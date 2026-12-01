@@ -59,8 +59,9 @@ loaded, the log also says `Browser extension connected`.
 pythonw audio_follow.py
 ```
 A speaker icon appears in the tray (check the `^` overflow). Right-click it to pick each
-screen's speaker and mic, pause, reload the config, open the log, quit, or restart.
-**Restart** starts a fresh copy (loading any code changes) without moving apps to Default first.
+screen's speaker, mic and volume, pause, or quit. Rarely needed items live under **More**:
+open the log or config file, reload the config, and **Restart**, which starts a fresh copy
+(loading any code changes) without moving apps to Default first.
 
 **Pausing or quitting** puts every app's speaker and mic back on Windows' default (the same as
 Volume mixer → Reset), so nothing stays stuck on Audio Follow's last choice. This also clears
@@ -164,11 +165,11 @@ always excluded.
 - `poll_seconds`: how often it checks for apps that just started playing (default 0.5;
   window moves are picked up instantly regardless)
 
-Right-click the tray icon → **Reload config** after editing.
+Right-click the tray icon → **More** → **Reload config** after editing.
 
 ## Troubleshooting
 
-- **Nothing switches:** open the log (tray menu → **Open log**, or
+- **Nothing switches:** open the log (tray menu → **More** → **Open log**, or
   `%LOCALAPPDATA%\AudioFollow\audio_follow.log`). It and the state file live there, not in
   this folder, because Defender's Controlled Folder Access blocks `pythonw.exe` from writing
   to Documents. `Couldn't route ...` lines mean Windows refused the switch. Switching uses an

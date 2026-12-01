@@ -1315,11 +1315,13 @@ def run_tray(router, worker):
     menu = pystray.Menu(lambda: screen_items() + [
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Paused", toggle_pause, checked=lambda item: router.paused),
-        pystray.MenuItem("Reload config", lambda icon, item: router.reload_config()),
-        pystray.MenuItem("Open config file", lambda icon, item: os.startfile(CONFIG_PATH)),
-        pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH)),
+        pystray.MenuItem("More", pystray.Menu(   # rarely needed, kept out of the way
+            pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH)),
+            pystray.MenuItem("Open config file", lambda icon, item: os.startfile(CONFIG_PATH)),
+            pystray.MenuItem("Reload config", lambda icon, item: router.reload_config()),
+            pystray.MenuItem("Restart", restart),
+        )),
         pystray.MenuItem("Quit", quit_app),
-        pystray.MenuItem("Restart", restart),
     ])
     icon = pystray.Icon("audio_follow", _make_icon(), APP_NAME, menu)
     def refresh_menu():
