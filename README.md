@@ -29,6 +29,10 @@ which window is playing and that tab's title, and only on your own PC.
 
 Right-click the speaker icon:
 
+
+https://github.com/user-attachments/assets/f66deec7-de16-40dd-a24f-0aeab897c8ac
+
+
 ![The Audio Follow tray menu: each screen has Speakers, Microphone and Volume](docs/tray-menu.gif)
 
 - **Speakers**: where apps on that screen play. Pick headphones, another speaker, anything connected.
