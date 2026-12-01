@@ -290,6 +290,58 @@ class Settings(unittest.TestCase):
         cfg["monitors"]["x"] = {}
         self.assertEqual(af.DEFAULT_CONFIG["monitors"], {})
 
+    def in_temp_settings(self, content):
+        """load_config() with a settings file holding `content`, in a throwaway folder."""
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d)
+        path = os.path.join(d, "audio_follow_config.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        self.addCleanup(setattr, af, "config_recovered", False)
+        with mock.patch.object(af, "CONFIG_PATH", path), mock.patch.object(af, "DATA_DIR", d), \
+                mock.patch.object(af, "LEGACY_CONFIG_PATH", os.path.join(d, "nope.json")):
+            cfg = af.load_config()
+            again = af.load_config()   # the next start (and the Router's own load) is fine
+        return d, path, cfg, again
+
+    def test_damaged_settings_dont_stop_it_starting(self):
+        for content in ['{"monitors": {"x": ', "[1, 2]", '{"monitors": "oops"}']:   # cut-off save, bad edits
+            with self.assertLogs("audio_follow", "WARNING"):                  # it's in the log
+                d, path, cfg, again = self.in_temp_settings(content)
+            self.assertEqual(cfg["monitors"], {})                          # fresh settings
+            self.assertEqual(again["monitors"], {})
+            self.assertTrue(af.config_recovered)                           # and it says so
+            with open(os.path.join(d, "audio_follow_config.broken.json"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), content)                        # the old file is kept
+            af.config_recovered = False
+
+    def test_good_settings_load_normally(self):
+        _, _, cfg, _ = self.in_temp_settings(json.dumps({"monitors": {BENQ: {"id": BENQ_SPK}}}))
+        self.assertEqual(cfg["monitors"][BENQ]["id"], BENQ_SPK)
+        self.assertFalse(af.config_recovered)
+
+    def test_saves_are_all_or_nothing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "settings.json")
+            af._write_json(path, {"a": 1})
+            with mock.patch.object(af.json, "dump", side_effect=OSError("disk full")):   # dies mid-save
+                with self.assertRaises(OSError):
+                    af._write_json(path, {"a": 2})
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"a": 1})                   # the last good save survives
+
+    def test_damaged_state_file_is_ignored(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.json")
+            for content in ["{oops", "[]"]:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                with mock.patch.object(af, "STATE_PATH", path):
+                    self.assertEqual(af.load_state(), {"last_screen": {}})
+
     def test_friendly_names(self):
         self.assertEqual(af.friendly_name(OUTPUTS[1], ["benq gw2480"]), "BenQ GW2480 speakers")
         self.assertEqual(af.friendly_name(OUTPUTS[0], ["benq gw2480"]), "Speakers")
@@ -652,6 +704,21 @@ class BrowserReports(RouterTest):
         self.assertEqual(self.r.helper_status(), "Browser helper: not connected")
         self.r.store = None
         self.assertEqual(self.r.helper_status(), "Browser helper: off")
+
+
+class Forgetting(RouterTest):
+    def test_closed_apps_are_forgotten_even_when_nothing_plays(self):
+        # Windows reuses process ids: a new app mustn't inherit a closed app's records.
+        r = self.r
+        r.chains[7] = [(7, "Spotify.exe")]
+        r.pinned[7] = SPEAKERS
+        r.routed_in[7] = MIC
+        r.failures[(7, af.E_RENDER)] = (BENQ_SPK, 3, 0.0)
+        with mock.patch.object(af, "list_sessions", lambda flow=af.E_RENDER: {}), \
+                mock.patch.object(r, "_refresh_devices", lambda: None), \
+                mock.patch.object(r, "_refresh_monitors", lambda: None):
+            r.tick()
+        self.assertEqual((r.chains, r.pinned, r.routed_in, r.failures), ({}, {}, {}, {}))
 
 
 class Retries(RouterTest):

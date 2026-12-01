@@ -175,24 +175,57 @@ log = logging.getLogger("audio_follow")
 
 # ---------------------------------------------------------------- config & state
 
+config_recovered = False   # the settings file couldn't be read and was set aside (told once, in the tray)
+
+
 def load_config():
+    global config_recovered
     cfg = copy.deepcopy(DEFAULT_CONFIG)   # deep: screens get paired into cfg["monitors"] while running
     path = CONFIG_PATH if os.path.exists(CONFIG_PATH) else LEGACY_CONFIG_PATH
-    if os.path.exists(path):
+    if not os.path.exists(path):
+        return cfg
+    try:
         with open(path, "r", encoding="utf-8") as f:
-            cfg.update(json.load(f))
-        if path == LEGACY_CONFIG_PATH:
-            try:
-                save_config(cfg)   # move it to its new home; the old file is left as it was
-            except OSError:
-                pass
+            saved = json.load(f)
+        if not isinstance(saved, dict) or not isinstance(saved.get("monitors", {}), dict):
+            raise ValueError("not an Audio Follow settings file")
+    except (OSError, ValueError) as e:   # unreadable, or a bad hand edit (JSON errors are ValueErrors)
+        # Starting anyway beats not starting at all: keep the broken file for reference, start
+        # fresh (screens get paired with their speakers again by themselves) and say so.
+        log.warning("Couldn't read the settings in %s (%s): starting with fresh settings", path, e)
+        try:
+            os.replace(path, os.path.splitext(path)[0] + ".broken.json")
+        except OSError:
+            pass
+        try:
+            save_config(cfg)
+        except OSError:
+            pass
+        config_recovered = True
+        return cfg
+    cfg.update(saved)
+    if path == LEGACY_CONFIG_PATH:
+        try:
+            save_config(cfg)   # move it to its new home; the old file is left as it was
+        except OSError:
+            pass
     return cfg
+
+
+def _write_json(path, data):
+    """Save a file so it's never left half-written (e.g. by a crash or power cut mid-save):
+    write a temporary copy next to it, then swap it in, in one step."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def save_config(cfg):
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2)
+    _write_json(CONFIG_PATH, cfg)
 
 
 def version_tuple(v):
@@ -218,9 +251,12 @@ def latest_release():
 def load_state():
     try:
         with open(STATE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            state = json.load(f)
+        if isinstance(state, dict):
+            return state
     except Exception:
-        return {"last_screen": {}}
+        pass
+    return {"last_screen": {}}   # missing or damaged: only tray picks are lost, which is fine
 
 
 _state_lock = threading.RLock()  # the tray menu and the router both change and save state
@@ -228,8 +264,8 @@ _state_lock = threading.RLock()  # the tray menu and the router both change and 
 
 def save_state(state):
     try:
-        with _state_lock, open(STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
+        with _state_lock:
+            _write_json(STATE_PATH, state)
     except Exception:
         log.exception("Couldn't save state")
 
@@ -1405,6 +1441,7 @@ class Router:
         # Apps that play or record get their mic set too, so the right one is ready before a call starts.
         pids = set(sessions) | set(list_sessions(E_CAPTURE))
         pids.discard(os.getpid())
+        self._forget_gone(sessions, pids)
         if not pids:
             return
         wins = windows_by_pid()
@@ -1424,6 +1461,12 @@ class Router:
             elif pid in sessions:
                 self._speaker_missing(key, app)
 
+
+    def _forget_gone(self, sessions, pids):
+        """
+        Forget apps that stopped playing or closed. Done every check, also when nothing at all is
+        playing: Windows reuses process ids, and a new app mustn't inherit a closed one's records.
+        """
         for pid in [p for p in self.pending if p not in sessions]:
             del self.pending[pid]
         for pid in [p for p in self.routed if p not in sessions]:
@@ -1773,6 +1816,10 @@ def run_tray(router, worker):
         if router.first_run:
             notify("Audio Follow is running. Each app's sound now follows its window to that screen's "
                    "speakers. Right-click this speaker icon to change a screen's speakers or mic.")
+        elif config_recovered:
+            notify("Audio Follow's settings file was damaged, so it started with fresh settings: your "
+                   "screens are being matched with their speakers again. The old file was kept as "
+                   "audio_follow_config.broken.json.")
 
     icon.run(setup=setup)
     worker.join(timeout=3)
