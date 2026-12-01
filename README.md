@@ -43,15 +43,22 @@ Right-click the speaker icon:
   of the normal Windows volume.
 - **The Windows volume slider and volume keys** control the speakers of the screen you're in: click
   a window on the other screen and they switch to its speakers. (Windows' own sounds, like
-  notifications, play there too. Calls keep the device Windows uses for calls.)
-- **Paused** and **Quit** put every app back on Windows' normal speakers.
+  notifications, play there too. Calls keep the device Windows uses for calls.) Picking a device
+  in Windows' own sound menu (the **>** next to the slider) works too: the screen you're in
+  switches to it.
+- **Paused** and **Quit** put everything back the way Windows would have it without Audio Follow:
+  every app on Windows' normal speakers at its own volume, and Windows' speaker choice (including
+  headphones that connected in the meantime).
 
 Hover over the icon to see what each screen is using.
 
 **Plugged in a new monitor?** Audio Follow matches it with its speakers by itself and tells you.
 
-**Bluetooth headphones**: once connected, they appear under **Speakers**. If they disconnect,
-that screen goes back to its usual speakers, and returns to the headphones when they reconnect.
+**Bluetooth headphones**: the first time new headphones connect, the screen you're in switches to
+them (Audio Follow tells you). After that, each screen keeps what you pick under **Speakers**: if
+the headphones disconnect, that screen goes back to its usual speakers, and returns to the
+headphones when they reconnect. A screen you've set to its speakers stays on them when the
+headphones connect, e.g. so a game doesn't end up in your earbuds while they're on a phone call.
 While an app uses a Bluetooth headset's mic (a call), the headset sounds like a phone call: that's
 Bluetooth, not Audio Follow. To keep full quality, set that screen's **Microphone** to your
 laptop's mic.

@@ -100,6 +100,7 @@ DEVICE_STATE_ACTIVE = 0x1
 DEVICE_REFRESH_SECONDS = 2   # how quickly a connected/disconnected headset is noticed
 MISSING_NOTIFY_SECONDS = 30  # a screen's speaker missing this long while an app needs it -> tell the user
 NEW_SCREEN_SECONDS = 4       # wait this long before pairing a new screen: its HDMI audio can appear a moment later
+JUST_CONNECTED_SECONDS = 10  # Windows making a device the default this soon after it connects isn't your pick
 # Endpoint property keys (lower-cased "{fmtid} pid", as pycaw stores them)
 PKEY_ENUMERATOR_NAME = "{a45c254e-df1c-4efd-8020-67d146a850e0} 24"   # "HDAUDIO", "BTHENUM", ...
 PKEY_PARENT_NAME = "{b3f8fa53-0004-438e-9003-51a46e139bfc} 6"        # "SOUNDPEATS Air6 HS Hands-Free"
@@ -861,6 +862,8 @@ class Router:
         self.update = None              # {"version", "url"} when a newer release exists
         self.pinned = {}                # pid -> output we set for it explicitly (so it ignores the default)
         self.default_failed = set()     # outputs Windows refused as default (warned once)
+        self.expected_default = None    # the default output as we last set or saw it
+        self.connected_at = {}          # output id -> when it (re)connected
         self.last_fg = None
         self.last_app_window = None     # the app window you were last in (not the taskbar/flyouts)
 
@@ -920,6 +923,7 @@ class Router:
         self.pinned.clear()
         self.warned.clear()
         log.info("All apps back on Default (and 100% volume)")
+        self._restore_default()
 
     # -- update notice
 
@@ -1106,7 +1110,8 @@ class Router:
             since = self.unpaired_since.setdefault(key, now)
             if now - since < NEW_SCREEN_SECONDS or not self.outputs:
                 continue   # a just-plugged monitor's speakers can show up a moment after the picture
-            d = guess_speaker(m, self.outputs, self.default_output, names)
+            usual = self.state.get("windows_default") or self.default_output   # before we moved it
+            d = guess_speaker(m, self.outputs, usual, names)
             if not d:
                 continue
             self.cfg["monitors"][key] = {"label": describe_monitor(m), "id": d["id"], "name": d["name"]}
@@ -1151,6 +1156,66 @@ class Router:
             self.default_mic = default_device_id(E_CAPTURE)
             self.default_output = default_device_id(E_RENDER)
             self.dev_refresh = now
+            for d in self.outputs:
+                self.connected_at.setdefault(d["id"], now)
+            for dev_id in [i for i in self.connected_at if i not in {d["id"] for d in self.outputs}]:
+                del self.connected_at[dev_id]   # disconnected: reconnecting counts as just connected
+            self._new_headphones()
+            self._adopt_default_pick(now)
+
+    def _new_headphones(self):
+        """
+        The first time new Bluetooth headphones connect, the screen you're in switches to them, as
+        Windows would. After that the screen's speaker pick decides (so reconnecting earbuds in the
+        middle of a phone call doesn't pull a game into them).
+        """
+        bt = [d for d in self.outputs if d["bluetooth"]]
+        known = self.state.get("known_headphones")
+        if known is None:
+            # First run of this version. Headphones already connected count as known for someone
+            # updating (nothing changes by surprise), but not for a brand-new install.
+            with _state_lock:
+                known = self.state["known_headphones"] = [] if self.first_run else [d["id"] for d in bt]
+                save_state(self.state)
+        key = self._active_screen()
+        title = dict(self.screens).get(key)
+        for d in bt:
+            if d["id"] in known or not title:
+                continue
+            with _state_lock:
+                known.append(d["id"])
+                save_state(self.state)
+            self.choose(key, "output", d["id"])
+            name = friendly_name(d, self.monitor_names)
+            log.info("New headphones %s: %s now plays on them", d["name"], title)
+            self.notify(f"{name} connected, so {title} now plays on them. To change it, right-click the "
+                        f"speaker icon by the clock and pick {title} → Speakers.")
+            break   # one at a time; another new pair is handled on the next check
+
+    def _adopt_default_pick(self, now):
+        """
+        The default output changed without us. Whatever it changed to is what Windows would be
+        using without Audio Follow, so it's what Pause/Quit put back.
+        If you picked it in Windows' own sound menu (the > next to the volume slider), it also
+        becomes the speakers of the screen you're in, as if picked in our tray, instead of being
+        undone. Not when Windows changed it itself: a device just connected, or ours went away.
+        """
+        new, ours = self.default_output, self.expected_default
+        if not new or not ours or new == ours:
+            return
+        self.expected_default = new
+        with _state_lock:   # Windows (or you) changed it: that's what Pause/Quit should go back to
+            self.state["windows_default"] = new
+            save_state(self.state)
+        ids = {d["id"] for d in self.outputs}
+        if new not in ids or ours not in ids or now - self.connected_at.get(new, now) < JUST_CONNECTED_SECONDS:
+            return
+        key = self._active_screen()
+        title = dict(self.screens).get(key)
+        if title:
+            name = next(d["name"] for d in self.outputs if d["id"] == new)
+            log.info("Picked %s in Windows' sound menu: %s now plays on it", name, title)
+            self.choose(key, "output", new)
 
     def _key_for_window(self, hwnd):
         # For a minimised window this uses where it'll restore to.
@@ -1270,24 +1335,44 @@ class Router:
         out = self.targets.get(self._active_screen(), (None, None))[0]
         if not out or out["id"] == self.default_output or out["id"] in self.default_failed:
             return
+        if self.default_output and "windows_default" not in self.state:
+            with _state_lock:   # Windows' own choice, for Pause/Quit (kept across restarts and crashes)
+                self.state["windows_default"] = self.default_output
+                save_state(self.state)
         try:
             self.policy.set_default_output(out["id"])
         except Exception as e:
             self.default_failed.add(out["id"])
             log.warning("Couldn't make %s the default output: %s", out["name"], e)
             return
-        self.default_output = out["id"]
+        self.default_output = self.expected_default = out["id"]
         log.info("Default output -> %s (the screen you're in)", out["name"])
+
+    def _restore_default(self):
+        """Pause/Quit: Windows' default output goes back to what Windows itself would be using."""
+        original = self.state.get("windows_default")
+        self.expected_default = None
+        if not original:
+            return
+        if any(d["id"] == original for d in list_devices(E_RENDER)) and original != default_device_id(E_RENDER):
+            try:
+                self.policy.set_default_output(original)
+                log.info("Default output back to what it was")
+            except Exception as e:
+                log.warning("Couldn't put the default output back: %s", e)
+        with _state_lock:
+            self.state.pop("windows_default", None)
+            save_state(self.state)
 
     # -- main loop
 
     def tick(self):
         if self.dragging and time.monotonic() - self.drag_started < MAX_DRAG_SECONDS:
             return  # wait until the window is dropped
+        self._note_foreground(win32gui.GetForegroundWindow())   # new headphones go to the screen you're in
         self._refresh_devices()    # first: pairing a new screen needs the current speakers
         self._refresh_monitors()
         self._update_targets()
-        self._note_foreground(win32gui.GetForegroundWindow())
         self._follow_default()
         summary = self.summary()
         if summary != self.last_summary:   # e.g. a volume pick: refresh the tooltip

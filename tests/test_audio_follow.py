@@ -405,6 +405,43 @@ class Volume(RouterTest):
         self.assertEqual(self.applied, [("game", 70), ("game", 100)])
 
 
+class NewHeadphones(RouterTest):
+    def setUp(self):
+        super().setUp()
+        self.r._active_screen = lambda: LAPTOP
+
+    def test_updating_counts_connected_headphones_as_known(self):
+        self.r._new_headphones()
+        self.assertEqual(self.r.state["known_headphones"], [BUDS])
+        self.assertNotIn(LAPTOP, self.r.state["screens"])
+        self.assertEqual(self.notes, [])
+
+    def test_new_headphones_are_used_by_the_screen_you_are_in_the_first_time_only(self):
+        self.r.state["known_headphones"] = []
+        self.r._new_headphones()
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP)[0], BUDS)
+        self.assertEqual(self.target(BENQ)[0], BENQ_SPK)
+        self.assertEqual(len(self.notes), 1)
+        self.r.choose(LAPTOP, "output", SPEAKERS)               # you switch back
+        self.r._new_headphones()                                # e.g. they reconnect
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP)[0], SPEAKERS)
+        self.assertEqual(len(self.notes), 1)
+
+    def test_brand_new_install_uses_headphones_already_connected(self):
+        self.r.first_run = True
+        self.r._new_headphones()
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP)[0], BUDS)
+
+    def test_waits_until_you_are_in_a_screen(self):
+        self.r.state["known_headphones"] = []
+        self.r._active_screen = lambda: None
+        self.r._new_headphones()
+        self.assertEqual(self.r.state["known_headphones"], [])
+
+
 class FakePolicy:
     def __init__(self):
         self.calls = []
@@ -470,6 +507,54 @@ class DefaultFollowsYou(RouterTest):
         self.r._route_output(7, "Spotify.exe", "Spotify.exe", OUTPUTS[0], info, 0.0)
         self.r._route_output(7, "Spotify.exe", "Spotify.exe", OUTPUTS[0], info, 1.0)
         self.assertEqual(self.r.policy.calls, [("set", 7, SPEAKERS, af.E_RENDER)])
+
+    def test_windows_sound_menu_pick_becomes_the_screens_speakers(self):
+        r = self.r
+        r.expected_default, r.default_output = SPEAKERS, BUDS   # you picked the earbuds next to the slider
+        r.connected_at = {SPEAKERS: 0.0, BENQ_SPK: 0.0, BUDS: 0.0}
+        r._adopt_default_pick(100.0)
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP)[0], BUDS)
+        r._follow_default()
+        self.assertEqual(self.defaults(), [])                   # not undone
+
+    def test_windows_switching_to_a_just_connected_device_is_not_your_pick(self):
+        r = self.r
+        r.expected_default, r.default_output = SPEAKERS, BUDS
+        r.connected_at = {SPEAKERS: 0.0, BENQ_SPK: 0.0, BUDS: 95.0}
+        r._adopt_default_pick(100.0)
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP)[0], SPEAKERS)
+        r._follow_default()
+        self.assertEqual(self.defaults(), [SPEAKERS])           # the game stays out of your earbuds
+        self.assertEqual(r.state["windows_default"], BUDS)      # but Quit leaves you on them, as Windows would
+
+    def test_windows_falling_back_when_our_device_went_away_is_not_your_pick(self):
+        r = self.r
+        r.outputs = [d for d in OUTPUTS if d["id"] != SPEAKERS]
+        r.expected_default, r.default_output = SPEAKERS, BENQ_SPK
+        r.connected_at = {BENQ_SPK: 0.0, BUDS: 0.0}
+        r._adopt_default_pick(100.0)
+        self.assertNotIn("output", r.state["screens"].get(LAPTOP, {}))
+
+    def test_quit_puts_windows_default_back(self):
+        r = self.r
+        r._follow_default()                                     # moves it off the earbuds
+        self.assertEqual(r.state["windows_default"], BUDS)
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS)), \
+                mock.patch.object(af, "default_device_id", lambda flow: SPEAKERS):
+            r._restore_default()
+        self.assertEqual(self.defaults(), [SPEAKERS, BUDS])
+        self.assertNotIn("windows_default", r.state)
+
+    def test_quit_leaves_it_when_the_old_default_is_gone(self):
+        r = self.r
+        r._follow_default()
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: OUTPUTS[:2]), \
+                mock.patch.object(af, "default_device_id", lambda flow: SPEAKERS):
+            r._restore_default()
+        self.assertEqual(self.defaults(), [SPEAKERS])
+        self.assertNotIn("windows_default", r.state)
 
     def test_flyouts_and_taskbar_dont_count_as_the_window_you_are_in(self):
         r = self.r
