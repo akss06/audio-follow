@@ -217,6 +217,16 @@ def _read_device(dev, dev_id):
     return d
 
 
+def short_device_name(d):
+    """
+    For the tooltip: "Headphones (SOUNDPEATS Air6 HS)" -> "SOUNDPEATS Air6 HS",
+    "2 - BenQ GW2480 (AMD High Definition Audio Device)" -> "BenQ GW2480", "Speakers (Realtek(R) Audio)" -> "Speakers".
+    """
+    if d["bluetooth"] and d["base"]:
+        return d["base"]
+    return re.sub(r"^\d+\s*-\s*", "", d["name"].split(" (")[0]).strip() or d["name"]
+
+
 def _plain_name(name):
     """ "2 - BenQ GW2480 (AMD ...)" -> "benq gw2480 (amd ...)": drop Windows' duplicate-numbering prefix."""
     return re.sub(r"^\d+\s*-\s*", "", name).strip().lower()
@@ -747,7 +757,8 @@ class Router:
         self.missing_notified = set()
         self.vol_applied = {}          # pid -> (volume, devices) last applied, so we only set it on changes
         self.notify = lambda msg: log.info("NOTICE: %s", msg)
-        self.on_change = lambda: None   # set by the tray to rebuild its menu
+        self.on_change = lambda: None   # set by the tray to rebuild its menu and tooltip
+        self.last_summary = None
 
     def reload_config(self):
         self.cfg = load_config()
@@ -780,6 +791,18 @@ class Router:
         self.reset_requested = paused
         log.info("Paused" if paused else "Resumed")
         self.wake.set()
+        self.on_change()   # tooltip shows "(paused)"
+
+    def summary(self):
+        """Tray tooltip: each screen's speaker and volume. Windows cuts tooltips at 127 characters."""
+        lines = [APP_NAME + (" (paused)" if self.paused else "")]
+        for key, title in self.screens:
+            out = self.targets.get(key, (None, None))[0]
+            name = short_device_name(out) if out else "no speaker"
+            level = self.volume(key)
+            lines.append(f"{title.replace(' screen', '')}: {name}" + (f", {level}%" if level is not None else ""))
+        text = "\n".join(lines)
+        return text if len(text) <= 127 else text[:126] + "…"
 
     def _reset_all_apps(self):
         self.reset_requested = False
@@ -1046,6 +1069,10 @@ class Router:
         self._refresh_monitors()
         self._refresh_devices()
         self._update_targets()
+        summary = self.summary()
+        if summary != self.last_summary:   # e.g. a volume pick: refresh the tooltip
+            self.last_summary = summary
+            self.on_change()
         sessions = list_sessions(E_RENDER)
         # Apps that play or record get their mic set too, so the right one is ready before a call starts.
         pids = set(sessions) | set(list_sessions(E_CAPTURE))
@@ -1329,9 +1356,11 @@ def run_tray(router, worker):
         # to be open, Windows just closes it.
         try:
             icon.update_menu()
+            icon.title = router.summary()   # hover text
         except Exception:
             log.exception("Couldn't refresh the tray menu")
     router.on_change = refresh_menu
+    router.last_summary = None   # the router may have checked before the tray existed: refresh on its next check
 
     def notify(msg):
         log.info("NOTICE: %s", msg)

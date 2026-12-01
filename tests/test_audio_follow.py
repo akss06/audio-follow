@@ -130,6 +130,25 @@ class Targets(RouterTest):
         self.assertNotIn("output", self.r.state["screens"][LAPTOP])
 
 
+class Tooltip(RouterTest):
+    def test_short_device_names(self):
+        self.assertEqual(af.short_device_name(OUTPUTS[1]), "BenQ GW2480")
+        self.assertEqual(af.short_device_name(OUTPUTS[0]), "Speakers")
+        self.assertEqual(af.short_device_name(OUTPUTS[2]), "Buds")
+
+    def test_summary_lists_screens_left_to_right_with_volume(self):
+        self.r.choose(LAPTOP, "output", BUDS)
+        self.r.set_volume(BENQ, 80)
+        self.refresh()
+        self.assertEqual(self.r.summary(), "Audio Follow\nBenQ GW2480: BenQ GW2480, 80%\nLaptop: Buds")
+
+    def test_summary_shows_paused_and_fits_windows_limit(self):
+        self.r.paused = True
+        self.assertTrue(self.r.summary().startswith("Audio Follow (paused)"))
+        self.r.screens = [(LAPTOP, "A very long screen name " * 10)]
+        self.assertLessEqual(len(self.r.summary()), 127)
+
+
 class SelfHealing(RouterTest):
     def test_recreated_speaker_is_found_by_name(self):
         new = dev("{0.0.0.00000000}.{new-benq}", "3 - BenQ GW2480 (AMD High Definition Audio Device)")
@@ -402,6 +421,11 @@ class TrayMenu(RouterTest):
         self.assertEqual(self.item(self.item(menu, "BenQ").submenu, "Volume").text, "Volume (40%)")
         self.item(volume, "App's own")(None)
         self.assertIsNone(self.r.volume(BENQ))
+
+    def test_tooltip_is_updated_with_the_menu(self):
+        self.build()
+        self.r.on_change()
+        self.assertEqual(self.captured["icon"].title, self.r.summary())
 
     def test_output_submenu_ticks_the_device_in_use(self):
         menu = self.build()
