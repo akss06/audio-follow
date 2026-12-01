@@ -6,6 +6,10 @@ Watching a video on your monitor? It plays from the monitor's speakers. Drag the
 laptop screen and the sound moves to the laptop speakers the moment you let go. Your mic follows
 too, and you can give each screen its own speakers, headphones, mic and volume.
 
+Turn your sound on (the video starts muted):
+
+https://github.com/user-attachments/assets/f66deec7-de16-40dd-a24f-0aeab897c8ac
+
 Works on Windows 10 (version 21H2 or newer) and Windows 11.
 
 ## Get started
@@ -28,10 +32,6 @@ which window is playing and that tab's title, and only on your own PC.
 ## Using it
 
 Right-click the speaker icon:
-
-
-https://github.com/user-attachments/assets/f66deec7-de16-40dd-a24f-0aeab897c8ac
-
 
 ![The Audio Follow tray menu: each screen has Speakers, Microphone and Volume](docs/tray-menu.gif)
 
