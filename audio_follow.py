@@ -57,15 +57,15 @@ import comtypes
 from comtypes import CLSCTX_ALL, GUID
 
 try:
-    from pycaw.pycaw import (AudioUtilities, IAudioEndpointVolume, IAudioSessionControl2,
+    from pycaw.pycaw import (AudioUtilities, IAudioSessionControl2,
                              IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume)
 except ImportError:  # older/newer pycaw layouts
     from pycaw.utils import AudioUtilities
     from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
     from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
     from pycaw.api.audioclient import ISimpleAudioVolume
-    from pycaw.api.endpointvolume import IAudioEndpointVolume
-from pycaw.callbacks import AudioEndpointVolumeCallback
+from pycaw.api.policyconfig import IPolicyConfig
+from pycaw.constants import CLSID_CPolicyConfigClient
 
 
 # ---------------------------------------------------------------- paths & constants
@@ -323,28 +323,6 @@ def default_device_id(flow):
         return None
 
 
-def endpoint_volume(device_id):
-    """A device's own volume control (what the Windows slider moves for the default one), or None."""
-    try:
-        unk = _enumerator().GetDevice(device_id).Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        # QueryInterface, not ctypes.cast: a cast pointer releases the object twice when it's
-        # dropped, so Windows frees it while it's still in use, and Audio Follow crashes.
-        return unk.QueryInterface(IAudioEndpointVolume)
-    except Exception:
-        return None
-
-
-class _VolumeWatch(AudioEndpointVolumeCallback):
-    """Wakes the router the moment the default output's volume or mute changes."""
-
-    def __init__(self, wake):
-        super().__init__()
-        self.wake = wake
-
-    def on_notify(self, *_args):
-        self.wake.set()
-
-
 def list_sessions(flow=E_RENDER):
     """
     Every app with an audio session on an output (or mic), and which device(s) it's on.
@@ -424,6 +402,17 @@ class PolicyConfig:
             ctypes.HRESULT, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_void_p
         )(vtbl[self.SET_PERSISTED_DEFAULT])
         self._clear_all = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)(vtbl[self.CLEAR_ALL_PERSISTED])
+        self._defaults = None   # IPolicyConfig, for Windows' own default output; made on first use
+
+    def set_default_output(self, device_id):
+        """
+        Windows' default output (what the volume slider, volume keys and speaker icon control).
+        Only the console and multimedia roles: the communications one, which calls use, is left alone.
+        """
+        if self._defaults is None:
+            self._defaults = comtypes.CoCreateInstance(CLSID_CPolicyConfigClient, IPolicyConfig, CLSCTX_ALL)
+        for role in (0, 1):
+            self._defaults.SetDefaultEndpoint(device_id, role)
 
     def reset_all_apps(self):
         """Put every app's output and mic back on Default (same as Volume mixer -> Reset)."""
@@ -870,8 +859,8 @@ class Router:
         self.on_change = lambda: None   # set by the tray to rebuild its menu and tooltip
         self.last_summary = None
         self.update = None              # {"version", "url"} when a newer release exists
-        self.master = None              # (id, volume control, watcher) of the Windows default output
-        self.master_level = None        # its (volume, muted) when last checked
+        self.pinned = {}                # pid -> output we set for it explicitly (so it ignores the default)
+        self.default_failed = set()     # outputs Windows refused as default (warned once)
         self.last_fg = None
         self.last_app_window = None     # the app window you were last in (not the taskbar/flyouts)
 
@@ -895,7 +884,6 @@ class Router:
         """Pausing puts every app back on Default (otherwise they'd stay on whatever we last set)."""
         self.paused = paused
         self.reset_requested = paused
-        self.master_level = None   # slider moves while paused aren't passed on when resuming
         log.info("Paused" if paused else "Resumed")
         self.wake.set()
         self.on_change()   # tooltip shows "(paused)"
@@ -929,6 +917,7 @@ class Router:
         self.pending.clear()
         self.routed.clear()
         self.routed_in.clear()
+        self.pinned.clear()
         self.warned.clear()
         log.info("All apps back on Default (and 100% volume)")
 
@@ -1272,60 +1261,23 @@ class Router:
         except Exception:
             return None
 
-    def _watch_master(self):
-        """The default output's volume control, re-attached whenever Windows changes the default."""
-        dev = self.default_output
-        if self.master and self.master[0] == dev:
-            return self.master[1]
-        if self.master:
-            try:
-                self.master[1].UnregisterControlChangeNotify(self.master[2])
-            except Exception:
-                pass
-        self.master = self.master_level = None
-        ep = endpoint_volume(dev) if dev else None
-        if not ep:
-            return None
-        watcher = _VolumeWatch(self.wake)
-        try:
-            ep.RegisterControlChangeNotify(watcher)
-        except Exception:
-            pass   # changes are still picked up on the next regular check, just less instantly
-        self.master = (dev, ep, watcher)
-        return ep
-
-    def _follow_slider(self):
+    def _follow_default(self):
         """
-        The Windows volume slider and volume keys only change the default output. When the window
-        you're in plays on other speakers (e.g. earbuds connected and became the default, but the
-        game stays on the laptop speakers), pass each change on to those speakers. It's passed on
-        as a step up or down, so their volume never jumps to the slider's number. Mute too.
+        Make the speakers of the screen you're in Windows' default output, so the volume slider,
+        volume keys and speaker icon are about what you're hearing. Apps aren't moved by this:
+        each one is pinned to its own screen's speakers (see _route_output).
         """
-        ep = self._watch_master()
-        if not ep:
-            return
-        try:
-            now = (float(ep.GetMasterVolumeLevelScalar()), bool(ep.GetMute()))
-        except Exception:
-            self.master = None   # device gone: re-attach on the next check
-            return
-        before, self.master_level = self.master_level, now
-        if before is None or now == before:
-            return
         out = self.targets.get(self._active_screen(), (None, None))[0]
-        if not out or out["id"] == self.master[0]:
-            return   # the slider already controls these speakers
-        target = endpoint_volume(out["id"])
-        if not target:
+        if not out or out["id"] == self.default_output or out["id"] in self.default_failed:
             return
         try:
-            if now[0] != before[0]:
-                level = float(target.GetMasterVolumeLevelScalar()) + now[0] - before[0]
-                target.SetMasterVolumeLevelScalar(min(1.0, max(0.0, level)), None)
-            if now[1] != before[1]:
-                target.SetMute(now[1], None)
-        except Exception:
-            log.exception("Couldn't pass the volume change on to %s", out["name"])
+            self.policy.set_default_output(out["id"])
+        except Exception as e:
+            self.default_failed.add(out["id"])
+            log.warning("Couldn't make %s the default output: %s", out["name"], e)
+            return
+        self.default_output = out["id"]
+        log.info("Default output -> %s (the screen you're in)", out["name"])
 
     # -- main loop
 
@@ -1336,7 +1288,7 @@ class Router:
         self._refresh_monitors()
         self._update_targets()
         self._note_foreground(win32gui.GetForegroundWindow())
-        self._follow_slider()
+        self._follow_default()
         summary = self.summary()
         if summary != self.last_summary:   # e.g. a volume pick: refresh the tooltip
             self.last_summary = summary
@@ -1371,6 +1323,8 @@ class Router:
             del self.pending[pid]
         for pid in [p for p in self.routed if p not in sessions]:
             del self.routed[pid]
+        for pid in [p for p in self.pinned if p not in sessions]:
+            del self.pinned[pid]
         for pid in [p for p in self.vol_applied if p not in sessions]:
             del self.vol_applied[pid]
         for pid in [p for p in self.routed_in if p not in pids]:
@@ -1413,6 +1367,11 @@ class Router:
             self.pending.pop(pid, None)
             self.routed.pop(pid, None)
             self.warned.discard(pid)
+            if self.pinned.get(pid) != tid:
+                # It's on the right speakers only because they're the default. Pin it there, or it
+                # would follow the default to the other screen's speakers as you click between screens.
+                self.pinned[pid] = tid
+                self._route(pid, name, target)
             return
 
         r = self.routed.get(pid)
@@ -1429,6 +1388,7 @@ class Router:
 
         self.pending.pop(pid, None)
         self.routed[pid] = (tid, now)   # recorded even on failure, so a failing switch isn't retried every check
+        self.pinned[pid] = tid
         if self._route(pid, name, target):
             self.warned.discard(pid)
         else:

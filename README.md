@@ -41,9 +41,9 @@ Right-click the speaker icon:
 - **Volume**: makes the apps on that screen quieter, e.g. a game on the laptop at 40% while a video
   on the monitor stays at 100%. *App's own volume* leaves apps alone (the default). This is on top
   of the normal Windows volume.
-- **The Windows volume slider and volume keys** change the speakers of the window you're in, even
-  when Windows' own default is something else (e.g. earbuds that just connected). The slider's
-  number may then not match what you hear, but up and down work as you'd expect.
+- **The Windows volume slider and volume keys** control the speakers of the screen you're in: click
+  a window on the other screen and they switch to its speakers. (Windows' own sounds, like
+  notifications, play there too. Calls keep the device Windows uses for calls.)
 - **Paused** and **Quit** put every app back on Windows' normal speakers.
 
 Hover over the icon to see what each screen is using.
