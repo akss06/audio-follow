@@ -808,24 +808,30 @@ class Router:
         """This screen's app volume (0-100), or None if never set (then apps' volumes are left alone)."""
         return self.choice(key, "volume")
 
-    def set_volume(self, key, level, save=True):
-        """Volume window: called continuously while a slider moves, with save=True on release."""
+    def set_volume(self, key, level):
+        """Tray Volume menu: a level 0-100, or None for "App's own volume"."""
         with _state_lock:
-            self.state["screens"].setdefault(key, {})["volume"] = int(level)
-            if save:
-                save_state(self.state)
+            screen = self.state["screens"].setdefault(key, {})
+            if level is None:
+                screen.pop("volume", None)
+            else:
+                screen["volume"] = int(level)
+            save_state(self.state)
         self.wake.set()
 
     def _apply_volume(self, pid, name, key, info):
         """
         Give an app its screen's volume, but only when something changed: the app arrived on
-        this screen, moved to another device, or the slider moved. Re-applying every check
+        this screen, moved to another device, or the level changed. Re-applying every check
         would fight volume sliders inside apps (e.g. Spotify's).
         """
         level = self.volume(key)
         if level is None:
+            if pid in self.vol_applied:   # we'd changed it, and its screen no longer sets one: back to 100%
+                set_app_volume(info, 100)
+                del self.vol_applied[pid]
             return
-        stamp = (level, frozenset(info["endpoints"]))
+        stamp = (key, level, frozenset(info["endpoints"]))
         if self.vol_applied.get(pid) == stamp:
             return
         set_app_volume(info, level)
@@ -1246,51 +1252,6 @@ def _make_icon():
     return img
 
 
-_volume_window_open = threading.Event()
-
-
-def show_volume_window(router):
-    """Small always-on-top window with a volume slider per connected screen (runs in its own thread)."""
-    if _volume_window_open.is_set():
-        return
-    _volume_window_open.set()
-    try:
-        import tkinter as tk
-        root = tk.Tk()
-        root.title(f"{APP_NAME} - volume")
-        root.attributes("-topmost", True)
-        root.resizable(False, False)
-        tk.Label(root, justify="left", anchor="w",
-                 text="Volume of the apps on each screen.\n"
-                      "Screens you never set keep each app's own volume.").pack(fill="x", padx=12, pady=(10, 0))
-        for key, title in router.screens:
-            level = router.volume(key)
-            scale = tk.Scale(root, label=title, from_=0, to=100, orient="horizontal", length=320)
-            scale.set(100 if level is None else level)
-            # attach the callback after set(), so just opening the window doesn't start managing a screen
-            scale.config(command=lambda v, key=key: router.set_volume(key, int(float(v)), save=False))
-            scale.bind("<ButtonRelease-1>", lambda e, key=key, s=scale: router.set_volume(key, s.get()))
-            scale.pack(padx=12, pady=4)
-
-        def close():
-            with _state_lock:
-                save_state(router.state)   # catches keyboard changes, which have no button release
-            root.destroy()
-        root.protocol("WM_DELETE_WINDOW", close)
-        tk.Button(root, text="Close", width=10, command=close).pack(pady=(4, 10))
-
-        # just above the tray, bottom-right of the main screen's work area
-        root.update_idletasks()
-        work = win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0)))["Work"]
-        root.geometry(f"+{work[2] - root.winfo_width() - 16}+{work[3] - root.winfo_height() - 16}")
-        root.focus_force()
-        root.mainloop()
-    except Exception:
-        log.exception("Volume window failed")
-    finally:
-        _volume_window_open.clear()
-
-
 def run_tray(router, worker):
     import pystray
 
@@ -1327,15 +1288,31 @@ def run_tray(router, worker):
                   for d in router.inputs]
         return items
 
+    def volume_items(key):
+        """A vertical list of levels, top = loudest, standing in for a slider (tray menus can't hold one)."""
+        current = router.volume(key)
+
+        def set_to(level):   # pystray only accepts actions taking (icon, item), so bind via a closure
+            return lambda icon, item: router.set_volume(key, level)
+
+        items = [pystray.MenuItem("App's own volume", set_to(None), radio=True,
+                                  checked=lambda item: current is None),
+                 pystray.Menu.SEPARATOR]
+        items += [pystray.MenuItem(f"{level}%", set_to(level), radio=True,
+                                   checked=lambda item, level=level: current == level)
+                  for level in range(100, -1, -10)]
+        return items
+
     def screen_items():
         return [pystray.MenuItem(title, pystray.Menu(
                     pystray.MenuItem("Output", pystray.Menu(lambda key=key: device_items(key, "output"))),
-                    pystray.MenuItem("Input", pystray.Menu(lambda key=key: device_items(key, "input")))))
+                    pystray.MenuItem("Input", pystray.Menu(lambda key=key: device_items(key, "input"))),
+                    pystray.MenuItem(lambda item, key=key: f"Volume ({router.volume(key)}%)"
+                                     if router.volume(key) is not None else "Volume",
+                                     pystray.Menu(lambda key=key: volume_items(key)))))
                 for key, title in router.screens]
 
     menu = pystray.Menu(lambda: screen_items() + [
-        pystray.MenuItem("Volume…", lambda icon, item: threading.Thread(
-            target=show_volume_window, args=(router,), daemon=True).start()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Paused", toggle_pause, checked=lambda item: router.paused),
         pystray.MenuItem("Reload config", lambda icon, item: router.reload_config()),

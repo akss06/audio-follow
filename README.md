@@ -93,13 +93,15 @@ Your picks are remembered across restarts.
   quality during calls, set the screen's **Input** to your laptop mic.
 - Headsets' "Hands-Free" outputs are left out of the Output list: they always sound like a call.
 
-**Volume per screen.** Tray → **Volume…** opens a slider for each screen. Apps on a screen
-play at that screen's volume: e.g. a game on the laptop at 40% and a video on the monitor at
-80%, even when both go to the same headphones. Drag the video to the laptop and it drops to 40%.
+**Volume per screen.** Each screen's submenu has **Volume ▸** with levels from 100% down to 0%.
+Apps on a screen play at that screen's volume: e.g. a game on the laptop at 40% and a video on
+the monitor at 80%, even when both go to the same headphones. Drag the video to the laptop and
+it drops to 40%.
 - It sets each app's own volume (its Volume mixer slider), on top of the speaker's volume.
-- It's only applied when an app arrives on a screen, changes device, or you move a slider,
+- It's only applied when an app arrives on a screen, changes device, or you pick a level,
   so volume sliders inside apps (e.g. Spotify's) keep working in between.
-- Screens you've never set leave apps' volumes alone. Pause and Quit put apps back to 100%.
+- **App's own volume** (the default) leaves apps alone. Switching a screen back to it, Pause
+  and Quit put the apps Audio Follow changed back to 100%.
 
 **Mics follow the window, like sound does.** An app gets the mic of the screen its window is
 on. Apps closed to the tray (e.g. Discord) use the screen they were last on.
