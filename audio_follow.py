@@ -90,6 +90,8 @@ PKEY_PARENT_NAME = "{b3f8fa53-0004-438e-9003-51a46e139bfc} 6"        # "SOUNDPEA
 SESSION_ACTIVE = 1
 SESSION_EXPIRED = 2
 MONITORINFOF_PRIMARY = 0x1
+DISPLAY_DEVICE_ACTIVE = 0x1
+DUPLICATE = "DUPLICATE|"     # key prefix for screens shown in duplicate (mirror) mode
 DWMWA_CLOAKED = 14
 DETACHED_PROCESS = 0x00000008
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -329,25 +331,35 @@ class PolicyConfig:
 # ---------------------------------------------------------------- monitors & windows
 
 def list_monitors():
-    """[{key, device, label, pnp, width, height, x, y, primary}]"""
+    """
+    [{key, device, label, pnp, members, width, height, x, y, primary}]
+    In duplicate (mirror) mode several monitors share one desktop area, so every window is on
+    all of them. That area becomes one screen: key "DUPLICATE|<monitor key>|<monitor key>", pnp "".
+    """
     mons = []
     for hmon, _hdc, _rect in win32api.EnumDisplayMonitors(None, None):
         info = win32api.GetMonitorInfo(hmon)
         device = info["Device"]                     # e.g. \\.\DISPLAY1
-        key, label, pnp = device, device, ""
-        try:
-            dd = win32api.EnumDisplayDevices(device, 0)
-            if dd.DeviceID:                         # e.g. MONITOR\BNQ78E5\{...}\0001
-                key = dd.DeviceID
+        members = []                                # [(key, pnp, label)] showing this desktop area
+        for i in range(8):
+            try:
+                dd = win32api.EnumDisplayDevices(device, i)
+            except Exception:
+                break
+            if dd.DeviceID and dd.StateFlags & DISPLAY_DEVICE_ACTIVE:   # e.g. MONITOR\BNQ78E5\{...}\0001
                 parts = dd.DeviceID.split("\\")
-                pnp = parts[1] if len(parts) > 1 else ""
-            if dd.DeviceString:                     # e.g. BenQ GW2480 / Generic PnP Monitor
-                label = dd.DeviceString
-        except Exception:
-            pass
+                members.append((dd.DeviceID, parts[1] if len(parts) > 1 else "", dd.DeviceString or device))
+        if len(members) > 1:
+            key = DUPLICATE + "|".join(sorted(k for k, _, _ in members))
+            pnp, label = "", "Duplicated screens"
+        elif members:
+            key, pnp, label = members[0]
+        else:
+            key, pnp, label = device, "", device
         l, t, r, b = info["Monitor"]
         mons.append({
             "key": key, "device": device, "label": label, "pnp": pnp,
+            "members": [k for k, _, _ in members],
             "width": r - l, "height": b - t, "x": l, "y": t,
             "primary": bool(info["Flags"] & MONITORINFOF_PRIMARY),
         })
@@ -397,12 +409,19 @@ def is_builtin_screen(pnp):
     return _builtin[pnp]
 
 
+def _pnp_title(pnp):
+    if is_builtin_screen(pnp):
+        return "Laptop screen"
+    return monitor_name(pnp) or f"Screen [{pnp}]"
+
+
 def screen_title(m):
+    if m["key"].startswith(DUPLICATE):   # e.g. "BenQ GW2480 + Laptop screen", external first
+        pnps = sorted((_pnp_code(k) for k in m["members"]), key=is_builtin_screen)
+        return " + ".join(_pnp_title(p) for p in pnps)
     if not m["pnp"]:
         return m["label"]
-    if is_builtin_screen(m["pnp"]):
-        return "Laptop screen"
-    return monitor_name(m["pnp"]) or f"Screen [{m['pnp']}]"
+    return _pnp_title(m["pnp"])
 
 
 def describe_monitor(m):
@@ -822,13 +841,30 @@ class Router:
         normal = [d for d in self.inputs if not d["bluetooth"]]
         return next((d for d in normal if d["id"] == self.default_mic), normal[0] if normal else None)
 
+    def pairing(self, key):
+        """
+        The --setup entry for a screen. A duplicated pair that --setup didn't pair itself uses an
+        external member's pairing (duplicating usually means watching/presenting on the big screen).
+        Its tray picks and volume are still remembered separately, under its own key.
+        """
+        pairs = self.cfg["monitors"]
+        if key in pairs:
+            return pairs[key]
+        if key and key.startswith(DUPLICATE):
+            members = sorted((k for k in key[len(DUPLICATE):].split("|") if k in pairs),
+                             key=lambda k: is_builtin_screen(_pnp_code(k)))
+            return pairs[members[0]] if members else None
+        return None
+
     def paired_output(self, key):
         """
         The screen's paired speaker. Audio driver updates can recreate a device under a new id
         (and renumber it, "2 - BenQ" -> "3 - BenQ"), so if the id is gone, fall back to the one
         connected output with the same name.
         """
-        pair = self.cfg["monitors"][key]
+        pair = self.pairing(key)
+        if not pair:
+            return None
         for d in self.outputs:
             if d["id"] == pair["id"]:
                 return d
@@ -850,7 +886,8 @@ class Router:
         return out, mic
 
     def _update_targets(self):
-        targets = {key: self._targets_for(key) for key in self.cfg["monitors"]}
+        keys = list(self.cfg["monitors"]) + [k for k, _ in self.screens if k not in self.cfg["monitors"]]
+        targets = {key: self._targets_for(key) for key in keys}
         for key, (out, _mic) in targets.items():
             if out:   # speaker is back: a later outage gets its own notice
                 self.missing_since.pop(key, None)
@@ -876,7 +913,7 @@ class Router:
                 m["key"] = moved.get(m["key"], m["key"])
             self.device_to_key = {m["device"]: m["key"] for m in mons}
             screens = [(m["key"], screen_title(m)) for m in sorted(mons, key=lambda m: m["x"])
-                       if m["key"] in self.cfg["monitors"]]
+                       if self.pairing(m["key"])]
             if screens != self.screens:
                 self.screens = screens
                 self.on_change()
@@ -971,7 +1008,7 @@ class Router:
         since = self.missing_since.setdefault(key, time.monotonic())
         if time.monotonic() - since > MISSING_NOTIFY_SECONDS and key not in self.missing_notified:
             self.missing_notified.add(key)
-            speaker = self.cfg["monitors"][key].get("name", "its paired speaker")
+            speaker = self.pairing(key).get("name", "its paired speaker")
             log.warning("%s's speaker (%s) isn't available; %s can't be switched", titles[key], speaker, app)
             self.notify(f"{titles[key]}'s speaker ({speaker}) isn't available, so {app} stays where "
                         "it is. If the speaker changed, run --setup.")
@@ -1064,7 +1101,7 @@ class Router:
             self._remember(app, key)
         elif not key and remember:
             key = self.state["last_screen"].get(app)   # closed to tray etc.
-        if key not in self.cfg["monitors"]:
+        if not self.pairing(key):
             return None  # unpaired screen / never seen
         return name, app, key
 

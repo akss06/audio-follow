@@ -134,6 +134,12 @@ the monitor (e.g. Edge there, Chrome on the laptop). For calls in the browser th
 easier way: Meet, Zoom, Teams and Discord on the web have their own speaker setting, so pick
 your headphones there and the call stays on them while the rest of the browser follows windows.
 
+**Duplicate (mirror) mode.** When screens show the same picture (Win+P → Duplicate), every
+window is on all of them, so they count as one screen, e.g. "BenQ GW2480 + Laptop screen" in
+the tray. It plays on the external monitor's paired speaker by default; its Output, Input and
+Volume picks are remembered separately from your extended-mode setup, so switching modes
+brings each one's setup back. "PC screen only" and "Second screen only" just have one screen.
+
 **Minimised apps.** These follow the screen they'll restore to.
 
 **Apps closed to the tray** (no window at all) go to the screen they were last seen on.
