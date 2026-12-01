@@ -1132,8 +1132,12 @@ class Router:
             self.outputs = [d for d in list_devices(E_RENDER) if not d["hands_free"]]
             self.inputs = list_devices(E_CAPTURE)
             appeared = {d["id"] for d in self.outputs + self.inputs} - before
-            for k in [k for k, f in self.failures.items() if f[0] in appeared]:
-                del self.failures[k]   # a device that (re)connected gets fresh tries
+            for (pid, flow), f in [(k, f) for k, f in self.failures.items() if f[0] in appeared]:
+                # A device that (re)connected gets fresh tries. For speakers, also forget the failed
+                # switch itself, or it would count as done and never be tried again.
+                del self.failures[(pid, flow)]
+                if flow == E_RENDER and self.routed.get(pid, (None,))[0] == f[0]:
+                    del self.routed[pid]
             self.default_mic = default_device_id(E_CAPTURE)
             self.default_output = default_device_id(E_RENDER)
             self.dev_refresh = now

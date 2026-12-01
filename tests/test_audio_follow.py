@@ -693,6 +693,24 @@ class Retries(RouterTest):
         self.assertEqual(self.notes, [])
         self.assertEqual(self.r.pinned[7], BENQ_SPK)
 
+    def refresh_devices(self, outputs):
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(outputs) if flow == af.E_RENDER else list(INPUTS)), \
+                mock.patch.object(af, "default_device_id", lambda flow: None):
+            self.r.dev_refresh = 0.0
+            self.r._refresh_devices()
+
+    def test_a_reconnected_speaker_gets_fresh_tries(self):
+        self.refresh_devices(OUTPUTS)
+        for now in (0.0, 3.5, 7.0, 20.0):
+            self.route(now)                                # BenQ speakers fail: 3 tries, then it gives up
+        self.assertEqual(len(self.tries), 3)
+        self.refresh_devices([d for d in OUTPUTS if d["id"] != BENQ_SPK])   # they disconnect...
+        self.refresh_devices(OUTPUTS)                                       # ...and come back
+        self.r.policy.fail = False
+        self.route(30.0)
+        self.assertEqual(len(self.tries), 4)
+        self.assertEqual(self.r.pinned[7], BENQ_SPK)
+
     def mic(self, device, now):
         with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS) + list(INPUTS)):
             self.r._route_mic(7, "Zoom.exe", device, now)
