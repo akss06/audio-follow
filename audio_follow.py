@@ -57,13 +57,15 @@ import comtypes
 from comtypes import CLSCTX_ALL, GUID
 
 try:
-    from pycaw.pycaw import (AudioUtilities, IAudioSessionControl2,
+    from pycaw.pycaw import (AudioUtilities, IAudioEndpointVolume, IAudioSessionControl2,
                              IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume)
 except ImportError:  # older/newer pycaw layouts
     from pycaw.utils import AudioUtilities
     from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
     from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
     from pycaw.api.audioclient import ISimpleAudioVolume
+    from pycaw.api.endpointvolume import IAudioEndpointVolume
+from pycaw.callbacks import AudioEndpointVolumeCallback
 
 
 # ---------------------------------------------------------------- paths & constants
@@ -122,7 +124,15 @@ OBJID_WINDOW = 0
 COALESCE_SECONDS = 0.05      # bundle a burst of window events into one check
 MAX_DRAG_SECONDS = 30        # safety net if a "drag ended" event is ever missed
 
-STUCK_SECONDS = 4           # app still playing on the old speakers this long after a switch = stuck
+# Windows' own UI takes focus while you use it (the volume flyout, taskbar, Start, our tray menu),
+# but you're still "in" the app you came from.
+SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "#32768",
+                 "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland",
+                 "XamlExplorerHostIslandWindow", "ControlCenterWindow"}
+SHELL_EXES = {"shellexperiencehost.exe", "shellhost.exe", "startmenuexperiencehost.exe",
+              "searchhost.exe", "searchapp.exe", "lockapp.exe"}
+
+STUCK_SECONDS = 4          # app still playing on the old speakers this long after a switch = stuck
 EXTENSION_MAX_AGE = 75       # seconds; extension heartbeats every 30s
 
 BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe"}
@@ -311,6 +321,26 @@ def default_device_id(flow):
         return _enumerator().GetDefaultAudioEndpoint(flow, 0).GetId()   # 0 = console role
     except Exception:
         return None
+
+
+def endpoint_volume(device_id):
+    """A device's own volume control (what the Windows slider moves for the default one), or None."""
+    try:
+        unk = _enumerator().GetDevice(device_id).Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+        return ctypes.cast(unk, ctypes.POINTER(IAudioEndpointVolume))
+    except Exception:
+        return None
+
+
+class _VolumeWatch(AudioEndpointVolumeCallback):
+    """Wakes the router the moment the default output's volume or mute changes."""
+
+    def __init__(self, wake):
+        super().__init__()
+        self.wake = wake
+
+    def on_notify(self, *_args):
+        self.wake.set()
 
 
 def list_sessions(flow=E_RENDER):
@@ -838,6 +868,10 @@ class Router:
         self.on_change = lambda: None   # set by the tray to rebuild its menu and tooltip
         self.last_summary = None
         self.update = None              # {"version", "url"} when a newer release exists
+        self.master = None              # (id, volume control, watcher) of the Windows default output
+        self.master_level = None        # its (volume, muted) when last checked
+        self.last_fg = None
+        self.last_app_window = None     # the app window you were last in (not the taskbar/flyouts)
 
     # -- per-screen output / mic
 
@@ -859,6 +893,7 @@ class Router:
         """Pausing puts every app back on Default (otherwise they'd stay on whatever we last set)."""
         self.paused = paused
         self.reset_requested = paused
+        self.master_level = None   # slider moves while paused aren't passed on when resuming
         log.info("Paused" if paused else "Resumed")
         self.wake.set()
         self.on_change()   # tooltip shows "(paused)"
@@ -1212,6 +1247,84 @@ class Router:
             self.notify(f"{nice} is still playing on its old speakers. Close and reopen {nice} "
                         f"to move it to {speaker}.")
 
+    # -- the Windows volume slider
+
+    def _note_foreground(self, fg):
+        """Remember the app window you're in. Clicking the volume flyout or taskbar doesn't count."""
+        if not fg or fg == self.last_fg:
+            return
+        self.last_fg = fg
+        try:
+            if win32gui.GetClassName(fg) in SHELL_CLASSES:
+                return
+            pid = win32process.GetWindowThreadProcessId(fg)[1]
+        except Exception:
+            return
+        if pid != os.getpid() and process_name(pid).lower() not in SHELL_EXES:
+            self.last_app_window = fg
+
+    def _active_screen(self):
+        hwnd = self.last_app_window
+        try:
+            return self._key_for_window(hwnd) if hwnd and win32gui.IsWindow(hwnd) else None
+        except Exception:
+            return None
+
+    def _watch_master(self):
+        """The default output's volume control, re-attached whenever Windows changes the default."""
+        dev = self.default_output
+        if self.master and self.master[0] == dev:
+            return self.master[1]
+        if self.master:
+            try:
+                self.master[1].UnregisterControlChangeNotify(self.master[2])
+            except Exception:
+                pass
+        self.master = self.master_level = None
+        ep = endpoint_volume(dev) if dev else None
+        if not ep:
+            return None
+        watcher = _VolumeWatch(self.wake)
+        try:
+            ep.RegisterControlChangeNotify(watcher)
+        except Exception:
+            pass   # changes are still picked up on the next regular check, just less instantly
+        self.master = (dev, ep, watcher)
+        return ep
+
+    def _follow_slider(self):
+        """
+        The Windows volume slider and volume keys only change the default output. When the window
+        you're in plays on other speakers (e.g. earbuds connected and became the default, but the
+        game stays on the laptop speakers), pass each change on to those speakers. It's passed on
+        as a step up or down, so their volume never jumps to the slider's number. Mute too.
+        """
+        ep = self._watch_master()
+        if not ep:
+            return
+        try:
+            now = (float(ep.GetMasterVolumeLevelScalar()), bool(ep.GetMute()))
+        except Exception:
+            self.master = None   # device gone: re-attach on the next check
+            return
+        before, self.master_level = self.master_level, now
+        if before is None or now == before:
+            return
+        out = self.targets.get(self._active_screen(), (None, None))[0]
+        if not out or out["id"] == self.master[0]:
+            return   # the slider already controls these speakers
+        target = endpoint_volume(out["id"])
+        if not target:
+            return
+        try:
+            if now[0] != before[0]:
+                level = float(target.GetMasterVolumeLevelScalar()) + now[0] - before[0]
+                target.SetMasterVolumeLevelScalar(min(1.0, max(0.0, level)), None)
+            if now[1] != before[1]:
+                target.SetMute(now[1], None)
+        except Exception:
+            log.exception("Couldn't pass the volume change on to %s", out["name"])
+
     # -- main loop
 
     def tick(self):
@@ -1220,6 +1333,8 @@ class Router:
         self._refresh_devices()    # first: pairing a new screen needs the current speakers
         self._refresh_monitors()
         self._update_targets()
+        self._note_foreground(win32gui.GetForegroundWindow())
+        self._follow_slider()
         summary = self.summary()
         if summary != self.last_summary:   # e.g. a volume pick: refresh the tooltip
             self.last_summary = summary

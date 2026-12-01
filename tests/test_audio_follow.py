@@ -405,6 +405,95 @@ class Volume(RouterTest):
         self.assertEqual(self.applied, [("game", 70), ("game", 100)])
 
 
+class FakeEndpoint:
+    """A device's own volume control."""
+
+    def __init__(self, level, muted=False):
+        self.level, self.muted = level, muted
+
+    def GetMasterVolumeLevelScalar(self):
+        return self.level
+
+    def GetMute(self):
+        return self.muted
+
+    def SetMasterVolumeLevelScalar(self, level, _context):
+        self.level = level
+
+    def SetMute(self, muted, _context):
+        self.muted = muted
+
+    def RegisterControlChangeNotify(self, _watcher):
+        pass
+
+
+class WindowsSlider(RouterTest):
+    """Earbuds became the Windows default, but the window you're in plays on other speakers."""
+
+    def setUp(self):
+        super().setUp()
+        self.devices = {BUDS: FakeEndpoint(0.54), SPEAKERS: FakeEndpoint(0.70), BENQ_SPK: FakeEndpoint(1.0)}
+        for name, value in [("endpoint_volume", self.devices.get), ("_VolumeWatch", lambda wake: None)]:
+            patcher = mock.patch.object(af, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.r.default_output = BUDS
+        self.screen = LAPTOP
+        self.r._active_screen = lambda: self.screen
+        self.r._follow_slider()   # first look: only notes where the slider is
+
+    def slide(self, level=None, muted=None):
+        buds = self.devices[BUDS]
+        buds.level = buds.level if level is None else level
+        buds.muted = buds.muted if muted is None else muted
+        self.r._follow_slider()
+
+    def test_slider_moves_the_speakers_of_the_window_you_are_in(self):
+        self.slide(0.44)
+        self.assertAlmostEqual(self.devices[SPEAKERS].level, 0.60)   # down 10, no jump to 44
+        self.assertEqual(self.devices[BENQ_SPK].level, 1.0)
+
+    def test_follows_you_to_the_other_screen(self):
+        self.screen = BENQ
+        self.slide(0.34)
+        self.assertAlmostEqual(self.devices[BENQ_SPK].level, 0.80)
+        self.assertEqual(self.devices[SPEAKERS].level, 0.70)
+
+    def test_stays_between_0_and_100(self):
+        self.screen = BENQ
+        self.slide(0.80)
+        self.assertEqual(self.devices[BENQ_SPK].level, 1.0)
+
+    def test_mute_is_passed_on(self):
+        self.slide(muted=True)
+        self.assertTrue(self.devices[SPEAKERS].muted)
+        self.slide(muted=False)
+        self.assertFalse(self.devices[SPEAKERS].muted)
+
+    def test_nothing_extra_when_the_slider_already_controls_those_speakers(self):
+        self.r.choose(LAPTOP, "output", BUDS)
+        self.refresh()
+        self.slide(0.30)
+        self.assertEqual(self.devices[SPEAKERS].level, 0.70)
+
+    def test_a_new_default_device_starts_fresh(self):
+        self.r.default_output = SPEAKERS
+        self.r._follow_slider()
+        self.devices[BUDS].level = 0.10   # the earbuds aren't the default any more: not followed
+        self.r._follow_slider()
+        self.assertEqual(self.devices[SPEAKERS].level, 0.70)
+
+    def test_flyouts_and_taskbar_dont_count_as_the_window_you_are_in(self):
+        r = self.r
+        with mock.patch.object(af.win32gui, "GetClassName", lambda h: {1: "Chrome_WidgetWin_1", 2: "Shell_TrayWnd"}.get(h, "Windows.UI.Core.CoreWindow")), \
+                mock.patch.object(af.win32process, "GetWindowThreadProcessId", lambda h: (0, 100 + h)), \
+                mock.patch.object(af, "process_name", lambda pid: {101: "chrome.exe", 103: "ShellHost.exe"}[pid]):
+            r._note_foreground(1)   # Chrome
+            r._note_foreground(2)   # taskbar
+            r._note_foreground(3)   # the quick settings flyout
+        self.assertEqual(r.last_app_window, 1)
+
+
 class FakePolicy:
     def __init__(self):
         self.calls = []
