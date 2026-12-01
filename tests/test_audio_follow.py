@@ -55,6 +55,7 @@ class RouterTest(unittest.TestCase):
         self.addCleanup(logging.disable, logging.NOTSET)
         for name, value in [
             ("save_state", lambda state: None),
+            ("save_config", lambda cfg: None),
             ("is_builtin_screen", lambda pnp: pnp == "SDC4161"),
             ("monitor_name", lambda pnp: {"BNQ78E7": "BenQ GW2480"}.get(pnp, "")),
             ("list_monitors", lambda: [dict(m) for m in EXTENDED]),
@@ -149,12 +150,95 @@ class Tooltip(RouterTest):
         self.assertLessEqual(len(self.r.summary()), 127)
 
 
+class AutoPairing(RouterTest):
+    def setUp(self):
+        super().setUp()
+        self.r.cfg["monitors"] = {}
+        self.saved = []
+        patcher = mock.patch.object(af, "save_config", lambda cfg: self.saved.append(1))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def guess(self, mon, outputs=OUTPUTS, default=SPEAKERS):
+        d = af.guess_speaker(mon, outputs, default, ["benq gw2480"])
+        return d and d["id"]
+
+    def test_monitor_gets_its_own_speakers_laptop_gets_the_usual_ones(self):
+        self.assertEqual(self.guess(EXTENDED[1]), BENQ_SPK)
+        self.assertEqual(self.guess(EXTENDED[0]), SPEAKERS)
+
+    def test_bluetooth_is_never_guessed_even_as_windows_default(self):
+        self.assertEqual(self.guess(EXTENDED[0], default=BUDS), SPEAKERS)
+
+    def test_monitor_without_speakers_gets_the_usual_ones(self):
+        no_benq = [d for d in OUTPUTS if d["id"] != BENQ_SPK]
+        self.assertEqual(self.guess(EXTENDED[1], outputs=no_benq), SPEAKERS)
+
+    def test_duplicated_pair_uses_the_monitors_speakers(self):
+        members = sorted([LAPTOP, BENQ])
+        dup = dict(EXTENDED[0], key=af.DUPLICATE + "|".join(members), pnp="", members=members)
+        self.assertEqual(self.guess(dup), BENQ_SPK)
+
+    def test_new_screens_are_paired_after_a_short_wait(self):
+        clock = [1000.0]
+        with mock.patch.object(af.time, "monotonic", lambda: clock[0]):
+            self.refresh()
+            self.assertEqual(self.r.cfg["monitors"], {})          # just appeared: wait for its speakers
+            clock[0] += af.NEW_SCREEN_SECONDS + 2
+            self.refresh()
+        self.assertEqual(self.r.cfg["monitors"][BENQ]["id"], BENQ_SPK)
+        self.assertEqual(self.r.cfg["monitors"][LAPTOP]["id"], SPEAKERS)
+        self.assertTrue(self.saved)
+        self.assertEqual([t for _, t in self.r.screens], ["BenQ GW2480", "Laptop screen"])
+
+    def test_new_monitor_later_gets_a_notice_but_not_on_first_run(self):
+        clock = [1000.0]
+        with mock.patch.object(af.time, "monotonic", lambda: clock[0]):
+            self.r.first_run = True
+            self.refresh(); clock[0] += 10; self.refresh()
+            self.assertEqual(self.notes, [])
+            self.r.cfg["monitors"].pop(BENQ)                       # the BenQ is "new" again
+            self.r.first_run = False
+            self.refresh(); clock[0] += 10; self.refresh()
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("BenQ GW2480 speakers", self.notes[0])
+
+
+class Settings(unittest.TestCase):
+    def test_old_settings_file_is_moved_to_appdata(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as old_dir, tempfile.TemporaryDirectory() as new_dir:
+            legacy = os.path.join(old_dir, "audio_follow_config.json")
+            with open(legacy, "w", encoding="utf-8") as f:
+                json.dump({"monitors": {BENQ: {"id": BENQ_SPK, "name": "BenQ"}}}, f)
+            new = os.path.join(new_dir, "audio_follow_config.json")
+            with mock.patch.object(af, "LEGACY_CONFIG_PATH", legacy), \
+                    mock.patch.object(af, "CONFIG_PATH", new), mock.patch.object(af, "DATA_DIR", new_dir):
+                cfg = af.load_config()
+            self.assertEqual(cfg["monitors"][BENQ]["id"], BENQ_SPK)
+            with open(new, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["monitors"][BENQ]["id"], BENQ_SPK)
+            self.assertTrue(os.path.exists(legacy))   # the old file is left alone
+
+    def test_loaded_settings_never_change_the_defaults(self):
+        with mock.patch.object(af, "CONFIG_PATH", "nope.json"), mock.patch.object(af, "LEGACY_CONFIG_PATH", "nope.json"):
+            cfg = af.load_config()
+        cfg["monitors"]["x"] = {}
+        self.assertEqual(af.DEFAULT_CONFIG["monitors"], {})
+
+    def test_friendly_names(self):
+        self.assertEqual(af.friendly_name(OUTPUTS[1], ["benq gw2480"]), "BenQ GW2480 speakers")
+        self.assertEqual(af.friendly_name(OUTPUTS[0], ["benq gw2480"]), "Speakers")
+        self.assertEqual(af.friendly_name(INPUTS[1]), "Buds")
+
+
 class SelfHealing(RouterTest):
-    def test_recreated_speaker_is_found_by_name(self):
+    def test_recreated_speaker_is_found_by_name_and_remembered(self):
         new = dev("{0.0.0.00000000}.{new-benq}", "3 - BenQ GW2480 (AMD High Definition Audio Device)")
         self.r.outputs = [d for d in OUTPUTS if d["id"] != BENQ_SPK] + [new]
         self.refresh()
         self.assertEqual(self.target(BENQ)[0], new["id"])
+        self.assertEqual(self.r.cfg["monitors"][BENQ]["id"], new["id"])
 
     def test_two_same_named_speakers_are_not_guessed(self):
         a = dev("{a}", "3 - BenQ GW2480 (AMD High Definition Audio Device)")
@@ -389,11 +473,15 @@ class TrayMenu(RouterTest):
             def __init__(self, name, image, title, menu):
                 captured["menu"], captured["icon"] = menu, self
 
-            def run(self):
-                pass
+            def run(self, setup=None):
+                if setup:
+                    setup(self)   # pystray calls this once the icon exists
 
             def update_menu(self):
                 pass
+
+            def notify(self, message, title=None):
+                captured.setdefault("notices", []).append(message)
 
             def stop(self):
                 captured["stopped"] = True
@@ -409,9 +497,35 @@ class TrayMenu(RouterTest):
     def item(menu, text):
         return next(i for i in menu.items if i.text.startswith(text))
 
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(af, "starts_with_windows", lambda: True)   # no real shortcut lookups
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_top_level_layout(self):
         texts = [i.text for i in self.build().items]
-        self.assertEqual(texts, ["BenQ GW2480", "Laptop screen", "- - - -", "Paused", "More", "Quit"])
+        self.assertEqual(texts, ["BenQ GW2480", "Laptop screen", "- - - -", "Start with Windows",
+                                 "Paused", "More", "Quit"])
+
+    def test_welcome_message_only_on_first_run(self):
+        self.build()
+        self.assertNotIn("notices", self.captured)
+        self.r.first_run = True
+        self.build()
+        self.assertEqual(len(self.captured["notices"]), 1)
+        self.assertIn("Right-click", self.captured["notices"][0])
+
+    def test_screen_submenu_uses_plain_words(self):
+        texts = [i.text for i in self.item(self.build(), "BenQ").submenu.items]
+        self.assertEqual(texts, ["Speakers", "Microphone", "Volume"])
+
+    def test_start_with_windows_checkbox_toggles_the_startup_shortcut(self):
+        menu = self.build()
+        calls = []
+        with mock.patch.object(af, "set_start_with_windows", calls.append):
+            self.item(menu, "Start with Windows")(self.captured["icon"])
+        self.assertEqual(calls, [False])
 
     def test_volume_submenu_sets_and_clears_the_level(self):
         menu = self.build()
@@ -427,15 +541,16 @@ class TrayMenu(RouterTest):
         self.r.on_change()
         self.assertEqual(self.captured["icon"].title, self.r.summary())
 
-    def test_output_submenu_ticks_the_device_in_use(self):
+    def test_speakers_submenu_uses_friendly_names_and_ticks_the_one_in_use(self):
         menu = self.build()
-        output = self.item(self.item(menu, "Laptop").submenu, "Output").submenu
-        self.assertEqual([i.text for i in output.items if i.checked], ["Speakers (Realtek(R) Audio)"])
+        speakers = self.item(self.item(menu, "Laptop").submenu, "Speakers").submenu
+        self.assertEqual([i.text for i in speakers.items], ["Speakers", "BenQ GW2480 speakers", "Buds"])
+        self.assertEqual([i.text for i in speakers.items if i.checked], ["Speakers"])
 
     def test_more_holds_the_rare_items_and_restart_works(self):
         menu = self.build()
         more = self.item(menu, "More").submenu
-        self.assertEqual([i.text for i in more.items], ["Open log", "Open config file", "Reload config", "Restart"])
+        self.assertEqual([i.text for i in more.items], ["Open log", "Restart"])
         self.item(more, "Restart")(self.captured["icon"])
         self.assertTrue(self.r.restarting)
         self.assertTrue(self.captured.get("stopped"))

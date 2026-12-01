@@ -20,7 +20,7 @@ How it works (every ~1 second):
      them automatically so they come back on the right speakers.
 
 Usage:
-  python audio_follow.py --setup     pair each screen with a speaker (run once)
+  python audio_follow.py --setup     pair screens with speakers by hand (optional: new screens pair themselves)
   python audio_follow.py --console   run with live logs in the terminal (for testing)
   pythonw audio_follow.py            run silently in the system tray
   python audio_follow.py --list      just print detected screens and speakers
@@ -28,6 +28,7 @@ Usage:
 """
 
 import argparse
+import copy
 import ctypes
 import json
 import logging
@@ -71,10 +72,11 @@ if FROZEN:
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-CONFIG_PATH = os.path.join(BASE_DIR, "audio_follow_config.json")
-# Files written while running live outside Documents: Defender's Controlled Folder Access
-# blocks pythonw.exe from writing there, and logging fails silently when it does.
+# Everything Audio Follow writes lives in %LOCALAPPDATA%: Defender's Controlled Folder Access
+# blocks unknown apps (pythonw.exe, the exe) from writing in Documents/Desktop, silently.
 DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "AudioFollow")
+CONFIG_PATH = os.path.join(DATA_DIR, "audio_follow_config.json")
+LEGACY_CONFIG_PATH = os.path.join(BASE_DIR, "audio_follow_config.json")   # where older versions kept it
 STATE_PATH = os.path.join(DATA_DIR, "audio_follow_state.json")
 LOG_PATH = os.path.join(DATA_DIR, "audio_follow.log")
 APP_NAME = "Audio Follow"
@@ -85,6 +87,7 @@ E_CAPTURE = 1                # microphones
 DEVICE_STATE_ACTIVE = 0x1
 DEVICE_REFRESH_SECONDS = 2   # how quickly a connected/disconnected headset is noticed
 MISSING_NOTIFY_SECONDS = 30  # a screen's speaker missing this long while an app needs it -> tell the user
+NEW_SCREEN_SECONDS = 4       # wait this long before pairing a new screen: its HDMI audio can appear a moment later
 # Endpoint property keys (lower-cased "{fmtid} pid", as pycaw stores them)
 PKEY_ENUMERATOR_NAME = "{a45c254e-df1c-4efd-8020-67d146a850e0} 24"   # "HDAUDIO", "BTHENUM", ...
 PKEY_PARENT_NAME = "{b3f8fa53-0004-438e-9003-51a46e139bfc} 6"        # "SOUNDPEATS Air6 HS Hands-Free"
@@ -140,14 +143,21 @@ log = logging.getLogger("audio_follow")
 # ---------------------------------------------------------------- config & state
 
 def load_config():
-    cfg = dict(DEFAULT_CONFIG)
-    if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)   # deep: screens get paired into cfg["monitors"] while running
+    path = CONFIG_PATH if os.path.exists(CONFIG_PATH) else LEGACY_CONFIG_PATH
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
             cfg.update(json.load(f))
+        if path == LEGACY_CONFIG_PATH:
+            try:
+                save_config(cfg)   # move it to its new home; the old file is left as it was
+            except OSError:
+                pass
     return cfg
 
 
 def save_config(cfg):
+    os.makedirs(DATA_DIR, exist_ok=True)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
 
@@ -226,6 +236,38 @@ def short_device_name(d):
     if d["bluetooth"] and d["base"]:
         return d["base"]
     return re.sub(r"^\d+\s*-\s*", "", d["name"].split(" (")[0]).strip() or d["name"]
+
+
+def friendly_name(d, monitor_names=()):
+    """For menus and messages: "SOUNDPEATS Air6 HS", "BenQ GW2480 speakers", "Speakers", "Microphone Array"."""
+    short = short_device_name(d)
+    if not d["bluetooth"] and any(n and n in _plain_name(d["name"]) for n in monitor_names):
+        return f"{short} speakers"
+    return short
+
+
+def guess_speaker(m, outputs, default_id, monitor_names=()):
+    """
+    Best-guess speakers for a screen Audio Follow hasn't seen before (changeable from the tray):
+    - a monitor: its own speakers. Windows names HDMI/DisplayPort audio after the monitor,
+      e.g. "2 - BenQ GW2480 (AMD High Definition Audio Device)" for a "BenQ GW2480".
+    - a laptop panel, or a monitor without speakers: the usual speakers (Windows' default if it's
+      a normal one). Bluetooth is never guessed, since headphones come and go.
+    """
+    wired = [d for d in outputs if not d["bluetooth"]]
+    pnps = [_pnp_code(k) for k in m.get("members", [])] or [m["pnp"]]
+    for pnp in sorted(pnps, key=is_builtin_screen):   # external screens first
+        name = "" if is_builtin_screen(pnp) else monitor_name(pnp).lower()
+        if name:
+            for d in wired:
+                if name in _plain_name(d["name"]):
+                    return d
+    # Speakers named after a connected monitor aren't the usual speakers.
+    usual = [d for d in wired if not any(n and n in _plain_name(d["name"]) for n in monitor_names)]
+    for d in usual:
+        if d["id"] == default_id:
+            return d
+    return next((d for d in usual if short_device_name(d).lower() == "speakers"), usual[0] if usual else None)
 
 
 def _plain_name(name):
@@ -750,6 +792,10 @@ class Router:
         self.outputs = []       # list_devices(E_RENDER) without call-mode outputs
         self.inputs = []        # list_devices(E_CAPTURE)
         self.default_mic = None
+        self.default_output = None
+        self.unpaired_since = {}        # monitor key -> when a not-yet-paired screen was first seen
+        self.monitor_names = []         # lower-case model names of connected monitors, for friendly names
+        self.first_run = False          # set by main() when there were no settings yet
         self.targets = {}       # monitor key -> (output device, mic device) in use right now
         self.healed = {}        # monitor key -> id of the same-named device used since its paired id vanished
         self.moved_logged = {}  # paired monitor key -> new key it was matched to (log once)
@@ -760,15 +806,6 @@ class Router:
         self.notify = lambda msg: log.info("NOTICE: %s", msg)
         self.on_change = lambda: None   # set by the tray to rebuild its menu and tooltip
         self.last_summary = None
-
-    def reload_config(self):
-        self.cfg = load_config()
-        self.pending.clear()
-        self.routed.clear()
-        self.routed_in.clear()
-        self.warned.clear()
-        self.mon_refresh = self.dev_refresh = 0.0
-        log.info("Config reloaded")
 
     # -- per-screen output / mic
 
@@ -811,7 +848,8 @@ class Router:
             self.policy.reset_all_apps()
         except OSError as e:
             log.warning("Couldn't reset apps: %s", e)
-            self.notify("Couldn't put apps back on Default - use Volume mixer -> Reset instead.")
+            self.notify("Couldn't put apps back on their normal speakers. To do it by hand: "
+                        "Settings → System → Sound → Volume mixer → Reset.")
             return
         # apps whose volume we changed go back to 100%
         for pid, info in list_sessions(E_RENDER).items():
@@ -903,8 +941,12 @@ class Router:
             return None   # not connected (e.g. the monitor is asleep), or ambiguous
         if self.healed.get(key) != same[0]["id"]:
             self.healed[key] = same[0]["id"]
-            log.info("Paired speaker %s was replaced by Windows - using %s. Run --setup to save it.",
-                     pair.get("name"), same[0]["name"])
+            log.info("Paired speaker %s was replaced by Windows - now using %s", pair.get("name"), same[0]["name"])
+            pair.update(id=same[0]["id"], name=same[0]["name"])   # remember it, so this is a one-off
+            try:
+                save_config(self.cfg)
+            except OSError:
+                log.exception("Couldn't save the updated pairing")
         return same[0]
 
     def _targets_for(self, key):
@@ -941,6 +983,7 @@ class Router:
             moved = self._moved_screens(mons)
             for m in mons:
                 m["key"] = moved.get(m["key"], m["key"])
+            self._pair_new_screens(mons, now)
             self.device_to_key = {m["device"]: m["key"] for m in mons}
             screens = [(m["key"], screen_title(m)) for m in sorted(mons, key=lambda m: m["x"])
                        if self.pairing(m["key"])]
@@ -948,6 +991,33 @@ class Router:
                 self.screens = screens
                 self.on_change()
             self.mon_refresh = now
+
+    def _pair_new_screens(self, mons, now):
+        """Screens seen for the first time get a best-guess speaker, changeable from the tray."""
+        names = [monitor_name(p).lower() for m in mons
+                 for p in ([_pnp_code(k) for k in m["members"]] or [m["pnp"]]) if p and not is_builtin_screen(p)]
+        self.monitor_names = names
+        for m in mons:
+            key = m["key"]
+            if self.pairing(key):
+                self.unpaired_since.pop(key, None)
+                continue
+            since = self.unpaired_since.setdefault(key, now)
+            if now - since < NEW_SCREEN_SECONDS or not self.outputs:
+                continue   # a just-plugged monitor's speakers can show up a moment after the picture
+            d = guess_speaker(m, self.outputs, self.default_output, names)
+            if not d:
+                continue
+            self.cfg["monitors"][key] = {"label": describe_monitor(m), "id": d["id"], "name": d["name"]}
+            try:
+                save_config(self.cfg)
+            except OSError:
+                log.exception("Couldn't save the pairing")
+            title = screen_title(m)
+            log.info("Paired %s with %s", title, d["name"])
+            if not self.first_run:   # on the first run the welcome message covers it
+                self.notify(f"{title} will play through {friendly_name(d, names)}. To change it, right-click "
+                            f"the speaker icon by the clock and pick {title} → Speakers.")
 
     def _moved_screens(self, mons):
         """
@@ -968,7 +1038,7 @@ class Router:
                 if self.moved_logged.get(same[0]) != m["key"]:
                     self.moved_logged[same[0]] = m["key"]
                     log.info("Screen %s is back under a new id - treating it as the paired one. "
-                             "Run --setup to save it.", m["pnp"])
+                             "(It keeps its speakers and picks.)", m["pnp"])
         return moved
 
     def _refresh_devices(self):
@@ -978,6 +1048,7 @@ class Router:
             self.outputs = [d for d in list_devices(E_RENDER) if not d["hands_free"]]
             self.inputs = list_devices(E_CAPTURE)
             self.default_mic = default_device_id(E_CAPTURE)
+            self.default_output = default_device_id(E_RENDER)
             self.dev_refresh = now
 
     def _key_for_window(self, hwnd):
@@ -1024,7 +1095,9 @@ class Router:
             log.warning("Couldn't route %s (pid %s) %s %s: %s", name or "?", pid, arrow, target["name"], e)
             if (name, target["id"]) not in self.failed_notified:
                 self.failed_notified.add((name, target["id"]))
-                self.notify(f"Couldn't switch {name or 'an app'} to {target['name']}. See the log for details.")
+                app = name.removesuffix(".exe") if name else "An app"
+                self.notify(f"Couldn't move {app} to {friendly_name(target, self.monitor_names)}. "
+                            f"Closing and reopening {app} usually fixes it.")
             return False
         log.info("%s (pid %s) %s %s (%.0f ms)", name or "?", pid, arrow, target["name"],
                  (time.perf_counter() - start) * 1000)
@@ -1040,35 +1113,37 @@ class Router:
             self.missing_notified.add(key)
             speaker = self.pairing(key).get("name", "its paired speaker")
             log.warning("%s's speaker (%s) isn't available; %s can't be switched", titles[key], speaker, app)
-            self.notify(f"{titles[key]}'s speaker ({speaker}) isn't available, so {app} stays where "
-                        "it is. If the speaker changed, run --setup.")
+            self.notify(f"{titles[key]}'s speakers aren't available, so {app.removesuffix('.exe')} is "
+                        f"playing somewhere else. To pick other speakers: right-click the speaker icon "
+                        f"→ {titles[key]} → Speakers.")
 
     def _handle_stuck(self, pid, name, app, target):
-        speaker = target.get("name", "the paired speakers")
+        speaker = friendly_name(target, self.monitor_names)
+        nice = app.removesuffix(".exe")
         restartable = {x.lower() for x in self.cfg.get("restart_to_switch", [])}
         if app.lower() in restartable and app.lower() not in BROWSER_EXES:
             log.info("%s ignored the switch - restarting it", app)
-            self.notify(f"Restarting {app} so it plays on {speaker}")
+            self.notify(f"Restarting {nice} so it plays on {speaker}.")
 
             def do_restart():
                 try:
                     restart_app(pid)
                 except Exception:
                     log.exception("Restart of %s failed", app)
-                    self.notify(f"Couldn't restart {app} - restart it yourself")
+                    self.notify(f"Couldn't restart {nice}. Close and reopen it to move its sound.")
             threading.Thread(target=do_restart, daemon=True).start()
         else:
             log.info("%s ignored the switch to %s", app, speaker)
-            self.notify(f"{app} didn't switch to {speaker}. Restart it, or add it to "
-                        f"\"restart_to_switch\" in the config to do this automatically.")
+            self.notify(f"{nice} is still playing on its old speakers. Close and reopen {nice} "
+                        f"to move it to {speaker}.")
 
     # -- main loop
 
     def tick(self):
         if self.dragging and time.monotonic() - self.drag_started < MAX_DRAG_SECONDS:
             return  # wait until the window is dropped
+        self._refresh_devices()    # first: pairing a new screen needs the current speakers
         self._refresh_monitors()
-        self._refresh_devices()
         self._update_targets()
         summary = self.summary()
         if summary != self.last_summary:   # e.g. a volume pick: refresh the tooltip
@@ -1222,27 +1297,52 @@ def launch_command():
     return [os.path.join(os.path.dirname(sys.executable), "pythonw.exe"), os.path.abspath(__file__)]
 
 
-def install_shortcuts():
-    """Point the Startup and desktop shortcuts at this copy of Audio Follow (after a move or upgrade)."""
+def shortcut_path(folder):
+    """Where the "Startup" or "Desktop" shortcut lives."""
+    import win32com.client
+    return os.path.join(win32com.client.Dispatch("WScript.Shell").SpecialFolders(folder), f"{APP_NAME}.lnk")
+
+
+def make_shortcut(folder):
+    """Create/refresh a shortcut that starts this copy of Audio Follow. Returns True on success."""
     import win32com.client
     cmd = launch_command()
-    if not os.path.isfile(cmd[0]):
-        print(f"{cmd[0]} not found")
-        return
-    shell = win32com.client.Dispatch("WScript.Shell")
+    path = shortcut_path(folder)
+    try:
+        lnk = win32com.client.Dispatch("WScript.Shell").CreateShortcut(path)
+        lnk.TargetPath = cmd[0]
+        lnk.Arguments = subprocess.list2cmdline(cmd[1:])
+        lnk.WorkingDirectory = BASE_DIR
+        lnk.Description = "Audio Follow tray app"
+        lnk.Save()
+        print(f"Saved {path}")
+        return True
+    except Exception as e:   # e.g. Controlled Folder Access protecting the Desktop
+        log.warning("Couldn't save %s: %s", path, e)
+        print(f"Couldn't save {path}: {e}")
+        return False
+
+
+def install_shortcuts():
+    """Point the Startup and desktop shortcuts at this copy of Audio Follow (after a move or upgrade)."""
     for folder in ("Startup", "Desktop"):
-        path = os.path.join(shell.SpecialFolders(folder), f"{APP_NAME}.lnk")
+        make_shortcut(folder)
+    print(f"Both run: {subprocess.list2cmdline(launch_command())}")
+
+
+def starts_with_windows():
+    return os.path.exists(shortcut_path("Startup"))
+
+
+def set_start_with_windows(on):
+    """Tray checkbox: add or remove the Startup shortcut (the desktop one is left alone)."""
+    if on:
+        make_shortcut("Startup")
+    else:
         try:
-            lnk = shell.CreateShortcut(path)
-            lnk.TargetPath = cmd[0]
-            lnk.Arguments = subprocess.list2cmdline(cmd[1:])
-            lnk.WorkingDirectory = BASE_DIR
-            lnk.Description = "Audio Follow tray app"
-            lnk.Save()
-            print(f"Saved {path}")
-        except Exception as e:   # e.g. Controlled Folder Access protecting the Desktop
-            print(f"Couldn't save {path}: {e}")
-    print(f"Both run: {subprocess.list2cmdline(cmd)}")
+            os.remove(shortcut_path("Startup"))
+        except FileNotFoundError:
+            pass
 
 
 def open_console():
@@ -1333,22 +1433,27 @@ def run_tray(router, worker):
     def pick(key, kind, device_id):
         return lambda icon, item: router.choose(key, kind, device_id)
 
+    def labels(devices):
+        """Friendly names, falling back to Windows' full name where two would look the same."""
+        names = [friendly_name(d, router.monitor_names) for d in devices]
+        return [n if names.count(n) == 1 else d["name"] for n, d in zip(names, devices)]
+
     def device_items(key, kind):
         """Radio list of devices for one screen; built fresh each time the menu is rebuilt."""
         out, mic = router.targets.get(key, (None, None))
         if kind == "output":
-            return [pystray.MenuItem(d["name"], pick(key, kind, d["id"]), radio=True,
+            return [pystray.MenuItem(label, pick(key, kind, d["id"]), radio=True,
                                      checked=lambda item, i=d["id"]: bool(out) and out["id"] == i)
-                    for d in router.outputs]
+                    for d, label in zip(router.outputs, labels(router.outputs))]
         chosen = router.choice(key, "input")
         chosen = chosen if any(d["id"] == chosen for d in router.inputs) else None
         auto = router.auto_mic(out)
-        items = [pystray.MenuItem(f"Automatic ({auto['name'] if auto else 'none'})",
-                                  pick(key, kind, None), radio=True,
+        auto_label = friendly_name(auto, router.monitor_names) if auto else "none"
+        items = [pystray.MenuItem(f"Automatic ({auto_label})", pick(key, kind, None), radio=True,
                                   checked=lambda item: chosen is None)]
-        items += [pystray.MenuItem(d["name"], pick(key, kind, d["id"]), radio=True,
+        items += [pystray.MenuItem(label, pick(key, kind, d["id"]), radio=True,
                                    checked=lambda item, i=d["id"]: chosen == i)
-                  for d in router.inputs]
+                  for d, label in zip(router.inputs, labels(router.inputs))]
         return items
 
     def volume_items(key):
@@ -1368,8 +1473,8 @@ def run_tray(router, worker):
 
     def screen_items():
         return [pystray.MenuItem(title, pystray.Menu(
-                    pystray.MenuItem("Output", pystray.Menu(lambda key=key: device_items(key, "output"))),
-                    pystray.MenuItem("Input", pystray.Menu(lambda key=key: device_items(key, "input"))),
+                    pystray.MenuItem("Speakers", pystray.Menu(lambda key=key: device_items(key, "output"))),
+                    pystray.MenuItem("Microphone", pystray.Menu(lambda key=key: device_items(key, "input"))),
                     pystray.MenuItem(lambda item, key=key: f"Volume ({router.volume(key)}%)"
                                      if router.volume(key) is not None else "Volume",
                                      pystray.Menu(lambda key=key: volume_items(key)))))
@@ -1377,12 +1482,12 @@ def run_tray(router, worker):
 
     menu = pystray.Menu(lambda: screen_items() + [
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Start with Windows", lambda icon, item: set_start_with_windows(not starts_with_windows()),
+                         checked=lambda item: starts_with_windows()),
         pystray.MenuItem("Paused", toggle_pause, checked=lambda item: router.paused),
         pystray.MenuItem("More", pystray.Menu(   # rarely needed, kept out of the way
             pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH)),
-            pystray.MenuItem("Open config file", lambda icon, item: os.startfile(CONFIG_PATH)),
-            pystray.MenuItem("Reload config", lambda icon, item: router.reload_config()),
-            pystray.MenuItem("Restart", restart),
+            pystray.MenuItem("Restart", restart),   # also how edits to the settings file take effect
         )),
         pystray.MenuItem("Quit", quit_app),
     ])
@@ -1406,7 +1511,13 @@ def run_tray(router, worker):
             pass
     router.notify = notify
 
-    icon.run()
+    def setup(icon):   # runs once the tray icon exists
+        icon.visible = True
+        if router.first_run:
+            notify("Audio Follow is running. Each app's sound now follows its window to that screen's "
+                   "speakers. Right-click this speaker icon to change a screen's speakers, mic or volume.")
+
+    icon.run(setup=setup)
     worker.join(timeout=3)
 
 
@@ -1453,31 +1564,24 @@ def main():
     # one copy at a time
     _mutex = win32event.CreateMutex(None, False, "AudioFollow_SingleInstance")
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
-        error_box("Audio Follow is already running (check the tray).")
+        error_box("Audio Follow is already running. Look for the speaker icon by the clock "
+                  "(it may be under the ^ arrow).")
         return
 
+    first_run = not (os.path.exists(CONFIG_PATH) or os.path.exists(LEGACY_CONFIG_PATH))
     cfg = load_config()
-    if not cfg.get("monitors"):   # first run: pair screens right away instead of erroring
-        opened = open_console()
-        try:
-            print(f"Welcome to {APP_NAME}! First, pair each screen with the speakers it plays through.")
-            run_setup()
-            if load_config().get("monitors"):
-                if input("\nStart Audio Follow with Windows (and add a desktop shortcut)? [Y/n] ").strip().lower() != "n":
-                    install_shortcuts()
-                print(f"\n{APP_NAME} is starting in the tray (check the ^ overflow by the clock).")
-        finally:
-            close_console(opened)
-        cfg = load_config()
-        if not cfg.get("monitors"):
-            error_box("No screens were paired, so there's nothing to do yet. Run Audio Follow again to pair them.")
-            return
 
     try:
         PolicyConfig()   # fail now with a message box rather than silently in the background
     except OSError as e:
-        error_box(f"This version of Windows doesn't support per-app audio switching.\n\n{e}")
+        error_box("Audio Follow can't switch app audio on this version of Windows, so it has "
+                  f"nothing to do and will close.\n\n(Technical detail: {e})")
         return
+
+    if first_run:
+        save_config(cfg)     # so the next start isn't a first run, even before any screen is paired
+        install_shortcuts()  # start with Windows + desktop shortcut; untick in the tray menu
+        log.info("First run: screens will be paired automatically")
 
     store = server = None
     port = int(cfg.get("extension_port") or 0)
@@ -1486,6 +1590,7 @@ def main():
         server = start_extension_listener(store, port)
 
     router = Router(store)
+    router.first_run = first_run
     if store:
         store.on_update = router.wake.set
     if start_window_hooks(router):
