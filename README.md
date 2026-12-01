@@ -87,11 +87,12 @@ is on Default. Do this once for each, for both speaker and mic:
 Some apps only pick up a new mic when the next call or recording starts. Rejoin if a mic
 change mid-call doesn't take.
 
-**Start with Windows:** press `Win + R`, type `shell:startup`, and create a shortcut there with
-target:
+**Start with Windows, plus a desktop shortcut:**
 ```
-pythonw.exe "C:\Users\<you>\Documents\AudioFollow\audio_follow.py"
+python audio_follow.py --install
 ```
+This creates both shortcuts for the current folder and Python. Run it again after moving the
+folder or upgrading Python, otherwise the old shortcuts point to nothing.
 Tray picks and remembered screens are stored in
 `%LOCALAPPDATA%\AudioFollow\audio_follow_state.json`.
 
@@ -145,7 +146,13 @@ Right-click the tray icon → **Reload config** after editing.
 - **Browser follows the focused window, not the playing one:** the helper isn't reaching the
   app. Check it's loaded in `chrome://extensions` and that the log says
   `Listening for the browser extension`.
-- **Screens changed** (new monitor, different port): run `--setup` again.
+- **Tray notifications:** you get one if a switch fails while the device is still connected,
+  or if a connected screen's speaker has been missing for 30 seconds while an app needs it.
+  An unplugged screen doesn't trigger anything.
+- **Screen on a different port:** if exactly one connected screen has the same model code as a
+  paired screen that's missing (e.g. `[BNQ78E7]`), it's treated as that screen and logged.
+  With two identical monitors it doesn't guess. Run `--setup` to save it.
+- **New monitor:** run `--setup` again.
 - **Audio driver updated:** Windows sometimes recreates a speaker under a new id (and renumbers
   it, e.g. "2 - BenQ" → "3 - BenQ"). Audio Follow then uses the one connected speaker with the
   same name and logs `Paired speaker ... was replaced by Windows`. Run `--setup` to save it.

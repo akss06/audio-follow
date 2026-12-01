@@ -24,6 +24,7 @@ Usage:
   python audio_follow.py --console   run with live logs in the terminal (for testing)
   pythonw audio_follow.py            run silently in the system tray
   python audio_follow.py --list      just print detected screens and speakers
+  python audio_follow.py --install   (re)create the Startup and desktop shortcuts
 """
 
 import argparse
@@ -81,6 +82,7 @@ E_RENDER = 0                 # output devices
 E_CAPTURE = 1                # microphones
 DEVICE_STATE_ACTIVE = 0x1
 DEVICE_REFRESH_SECONDS = 2   # how quickly a connected/disconnected headset is noticed
+MISSING_NOTIFY_SECONDS = 30  # a screen's speaker missing this long while an app needs it -> tell the user
 # Endpoint property keys (lower-cased "{fmtid} pid", as pycaw stores them)
 PKEY_ENUMERATOR_NAME = "{a45c254e-df1c-4efd-8020-67d146a850e0} 24"   # "HDAUDIO", "BTHENUM", ...
 PKEY_PARENT_NAME = "{b3f8fa53-0004-438e-9003-51a46e139bfc} 6"        # "SOUNDPEATS Air6 HS Hands-Free"
@@ -358,6 +360,12 @@ def monitor_name(pnp):
     except OSError:
         pass
     return ""
+
+
+def _pnp_code(monitor_key):
+    """MONITOR\\BNQ78E7\\{...}\\0001 -> BNQ78E7"""
+    parts = monitor_key.split("\\")
+    return parts[1] if len(parts) > 1 else ""
 
 
 def screen_title(m):
@@ -663,6 +671,10 @@ class Router:
         self.default_mic = None
         self.targets = {}       # monitor key -> (output device, mic device) in use right now
         self.healed = {}        # monitor key -> id of the same-named device used since its paired id vanished
+        self.moved_logged = {}  # paired monitor key -> new key it was matched to (log once)
+        self.failed_notified = set()   # (app, device id) switches we've already told the user failed
+        self.missing_since = {}        # monitor key -> when an app first wanted its missing speaker
+        self.missing_notified = set()
         self.notify = lambda msg: log.info("NOTICE: %s", msg)
         self.on_change = lambda: None   # set by the tray to rebuild its menu
 
@@ -754,6 +766,10 @@ class Router:
 
     def _update_targets(self):
         targets = {key: self._targets_for(key) for key in self.cfg["monitors"]}
+        for key, (out, _mic) in targets.items():
+            if out:   # speaker is back: a later outage gets its own notice
+                self.missing_since.pop(key, None)
+                self.missing_notified.discard(key)
         if targets == self.targets:
             return
         titles = dict(self.screens)
@@ -770,6 +786,9 @@ class Router:
         now = time.monotonic()
         if now - self.mon_refresh > 5:
             mons = list_monitors()
+            moved = self._moved_screens(mons)
+            for m in mons:
+                m["key"] = moved.get(m["key"], m["key"])
             self.device_to_key = {m["device"]: m["key"] for m in mons}
             screens = [(m["key"], screen_title(m)) for m in sorted(mons, key=lambda m: m["x"])
                        if m["key"] in self.cfg["monitors"]]
@@ -777,6 +796,28 @@ class Router:
                 self.screens = screens
                 self.on_change()
             self.mon_refresh = now
+
+    def _moved_screens(self, mons):
+        """
+        {connected key: paired key} for screens that came back under a new key, e.g. the BenQ on
+        another port shows up as MONITOR\\BNQ78E7\\...\\0002. Matched by model code, only when
+        exactly one missing pairing and one unpaired screen share it (two identical monitors: no guess).
+        """
+        paired = self.cfg["monitors"]
+        connected = {m["key"] for m in mons}
+        missing = [k for k in paired if k not in connected]
+        unpaired = [m for m in mons if m["key"] not in paired and m["pnp"]]
+        moved = {}
+        for m in unpaired:
+            same = [k for k in missing if _pnp_code(k) == m["pnp"]]
+            twins = [u for u in unpaired if u["pnp"] == m["pnp"]]
+            if len(same) == 1 and len(twins) == 1:
+                moved[m["key"]] = same[0]
+                if self.moved_logged.get(same[0]) != m["key"]:
+                    self.moved_logged[same[0]] = m["key"]
+                    log.info("Screen %s is back under a new id - treating it as the paired one. "
+                             "Run --setup to save it.", m["pnp"])
+        return moved
 
     def _refresh_devices(self):
         now = time.monotonic()
@@ -821,10 +862,34 @@ class Router:
         try:
             self.policy.set_app_device(pid, target["id"], flow)
         except OSError as e:
+            if not any(d["id"] == target["id"] for d in list_devices(flow)):
+                # It disconnected since the last device check (e.g. earbuds turned off): re-check now
+                # so the screen falls back straight away. Nothing for the user to do.
+                log.info("%s disconnected before %s could switch to it", target["name"], name or "?")
+                self.dev_refresh = 0.0
+                self.wake.set()
+                return False
             log.warning("Couldn't route %s (pid %s) %s %s: %s", name or "?", pid, arrow, target["name"], e)
-            return
+            if (name, target["id"]) not in self.failed_notified:
+                self.failed_notified.add((name, target["id"]))
+                self.notify(f"Couldn't switch {name or 'an app'} to {target['name']}. See the log for details.")
+            return False
         log.info("%s (pid %s) %s %s (%.0f ms)", name or "?", pid, arrow, target["name"],
                  (time.perf_counter() - start) * 1000)
+        return True
+
+    def _speaker_missing(self, key, app):
+        """An app wants this screen's speaker but there isn't one. Tell the user once, after a grace period."""
+        titles = dict(self.screens)
+        if key not in titles:
+            return   # screen unplugged (e.g. laptop on the go): nothing's wrong
+        since = self.missing_since.setdefault(key, time.monotonic())
+        if time.monotonic() - since > MISSING_NOTIFY_SECONDS and key not in self.missing_notified:
+            self.missing_notified.add(key)
+            speaker = self.cfg["monitors"][key].get("name", "its paired speaker")
+            log.warning("%s's speaker (%s) isn't available; %s can't be switched", titles[key], speaker, app)
+            self.notify(f"{titles[key]}'s speaker ({speaker}) isn't available, so {app} stays where "
+                        "it is. If the speaker changed, run --setup.")
 
     def _handle_stuck(self, pid, name, app, target):
         speaker = target.get("name", "the paired speakers")
@@ -874,6 +939,8 @@ class Router:
                 self.routed_in[pid] = mic["id"]
             if out and pid in sessions:
                 self._route_output(pid, name, app, out, sessions[pid], now)
+            elif pid in sessions:
+                self._speaker_missing(key, app)
 
         for pid in [p for p in self.pending if p not in sessions]:
             del self.pending[pid]
@@ -934,9 +1001,11 @@ class Router:
             return
 
         self.pending.pop(pid, None)
-        self._route(pid, name, target)
-        self.routed[pid] = (tid, now)
-        self.warned.discard(pid)
+        self.routed[pid] = (tid, now)   # recorded even on failure, so a failing switch isn't retried every check
+        if self._route(pid, name, target):
+            self.warned.discard(pid)
+        else:
+            self.warned.add(pid)        # it failed, it didn't "ignore" the switch - no stuck notice
 
     def run(self):
         comtypes.CoInitialize()
@@ -983,6 +1052,29 @@ def print_detected():
         print(f"  - {d['name']}")
     print()
     return mons, devs
+
+
+def install_shortcuts():
+    """Point the Startup and desktop shortcuts at this script and this Python (after a move or upgrade)."""
+    import win32com.client
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.isfile(pythonw):
+        print(f"pythonw.exe not found next to {sys.executable}")
+        return
+    shell = win32com.client.Dispatch("WScript.Shell")
+    for folder in ("Startup", "Desktop"):
+        path = os.path.join(shell.SpecialFolders(folder), f"{APP_NAME}.lnk")
+        try:
+            lnk = shell.CreateShortcut(path)
+            lnk.TargetPath = pythonw
+            lnk.Arguments = f'"{os.path.abspath(__file__)}"'
+            lnk.WorkingDirectory = BASE_DIR
+            lnk.Description = "Audio Follow tray app"
+            lnk.Save()
+            print(f"Saved {path}")
+        except Exception as e:   # e.g. Controlled Folder Access protecting the Desktop
+            print(f"Couldn't save {path}: {e}")
+    print(f"Both run: {pythonw} \"{os.path.abspath(__file__)}\"")
 
 
 def run_setup():
@@ -1109,8 +1201,13 @@ def main():
     ap.add_argument("--setup", action="store_true", help="pair each screen with a speaker")
     ap.add_argument("--console", action="store_true", help="run in the terminal with live logs")
     ap.add_argument("--list", action="store_true", help="print detected screens and speakers")
+    ap.add_argument("--install", action="store_true",
+                    help="(re)create the Startup and desktop shortcuts for this folder and Python")
     args = ap.parse_args()
 
+    if args.install:
+        install_shortcuts()
+        return
     if args.list:
         print_detected()
         return
