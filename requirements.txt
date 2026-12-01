@@ -1,6 +1,8 @@
-pycaw
-comtypes
-psutil
-pywin32
-pystray
-Pillow
+# Versions Audio Follow is tested with. Newer ones usually work too, but pycaw has moved
+# its modules between releases before, so these are the safe choice for a fresh install.
+comtypes==1.5.0
+Pillow==11.2.1
+psutil==7.0.0
+pycaw==20260927
+pystray==0.19.5
+pywin32==312

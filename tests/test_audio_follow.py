@@ -1,0 +1,421 @@
+"""
+Tests for Audio Follow's routing logic, using fake screens, devices and apps.
+Nothing here switches real audio or reads/writes your config or state files.
+
+Run from the project folder:  python -m unittest discover -s tests -v
+"""
+import json
+import logging
+import os
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import audio_follow as af  # noqa: E402
+
+LAPTOP = r"MONITOR\SDC4161\{4d36e96e-e325-11ce-bfc1-08002be10318}\0000"
+BENQ = r"MONITOR\BNQ78E7\{4d36e96e-e325-11ce-bfc1-08002be10318}\0001"
+SPEAKERS = "{0.0.0.00000000}.{speakers}"
+BENQ_SPK = "{0.0.0.00000000}.{benq}"
+BUDS = "{0.0.0.00000000}.{buds}"
+MIC = "{0.0.1.00000000}.{laptop-mic}"
+BUDS_MIC = "{0.0.1.00000000}.{buds-mic}"
+
+
+def dev(dev_id, name, bluetooth=False, base=""):
+    return {"id": dev_id, "name": name, "bluetooth": bluetooth, "hands_free": False, "base": base}
+
+
+OUTPUTS = [dev(SPEAKERS, "Speakers (Realtek(R) Audio)"),
+           dev(BENQ_SPK, "2 - BenQ GW2480 (AMD High Definition Audio Device)"),
+           dev(BUDS, "Headphones (Buds)", bluetooth=True, base="Buds")]
+INPUTS = [dev(MIC, "Microphone Array (Realtek(R) Audio)"),
+          dev(BUDS_MIC, "Headset (Buds)", bluetooth=True, base="Buds")]
+
+
+def monitor(key, x, device):
+    pnp = af._pnp_code(key)
+    return {"key": key, "device": device, "label": "Generic PnP Monitor", "pnp": pnp, "members": [key],
+            "width": 1920, "height": 1080, "x": x, "y": 0, "primary": x == 0}
+
+
+EXTENDED = [monitor(LAPTOP, 0, r"\\.\DISPLAY1"), monitor(BENQ, -1920, r"\\.\DISPLAY2")]
+
+
+class RouterTest(unittest.TestCase):
+    """A Router with two paired screens and fake devices; nothing touches real files or audio."""
+
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        for name, value in [
+            ("save_state", lambda state: None),
+            ("is_builtin_screen", lambda pnp: pnp == "SDC4161"),
+            ("monitor_name", lambda pnp: {"BNQ78E7": "BenQ GW2480"}.get(pnp, "")),
+            ("list_monitors", lambda: [dict(m) for m in EXTENDED]),
+        ]:
+            patcher = mock.patch.object(af, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        cfg = dict(af.DEFAULT_CONFIG, monitors={
+            LAPTOP: {"id": SPEAKERS, "name": "Speakers (Realtek(R) Audio)"},
+            BENQ: {"id": BENQ_SPK, "name": "2 - BenQ GW2480 (AMD High Definition Audio Device)"},
+        })
+        with mock.patch.object(af, "load_config", return_value=cfg), \
+                mock.patch.object(af, "load_state", side_effect=lambda: {"last_screen": {}}):
+            self.r = af.Router()
+        self.r.outputs, self.r.inputs, self.r.default_mic = list(OUTPUTS), list(INPUTS), MIC
+        self.notes = []
+        self.r.notify = self.notes.append
+        self.refresh()
+
+    def refresh(self):
+        self.r.mon_refresh = 0
+        self.r._refresh_monitors()
+        self.r._update_targets()
+
+    def target(self, key):
+        out, mic = self.r.targets[key]
+        return (out and out["id"], mic and mic["id"])
+
+
+class Helpers(unittest.TestCase):
+    def test_plain_name_drops_windows_numbering(self):
+        self.assertEqual(af._plain_name("2 - BenQ GW2480 (AMD)"), af._plain_name("3 - BenQ GW2480 (AMD)"))
+        self.assertEqual(af._plain_name("Speakers (Realtek)"), "speakers (realtek)")
+
+    def test_pnp_code(self):
+        self.assertEqual(af._pnp_code(BENQ), "BNQ78E7")
+        self.assertEqual(af._pnp_code("nonsense"), "")
+
+
+class Targets(RouterTest):
+    def test_defaults_are_the_paired_speakers_and_usual_mic(self):
+        self.assertEqual(self.target(LAPTOP), (SPEAKERS, MIC))
+        self.assertEqual(self.target(BENQ), (BENQ_SPK, MIC))
+
+    def test_screens_are_named_and_ordered_left_to_right(self):
+        self.assertEqual([t for _, t in self.r.screens], ["BenQ GW2480", "Laptop screen"])
+
+    def test_bluetooth_output_brings_its_own_mic(self):
+        self.r.choose(LAPTOP, "output", BUDS)
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP), (BUDS, BUDS_MIC))
+        self.assertEqual(self.target(BENQ), (BENQ_SPK, MIC))
+
+    def test_disconnected_headset_falls_back_and_comes_back(self):
+        self.r.choose(LAPTOP, "output", BUDS)
+        self.r.outputs = [d for d in OUTPUTS if not d["bluetooth"]]
+        self.r.inputs = [d for d in INPUTS if not d["bluetooth"]]
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP), (SPEAKERS, MIC))
+        self.r.outputs, self.r.inputs = list(OUTPUTS), list(INPUTS)
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP), (BUDS, BUDS_MIC))
+
+    def test_explicit_mic_overrides_automatic(self):
+        self.r.choose(LAPTOP, "output", BUDS)
+        self.r.choose(LAPTOP, "input", MIC)
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP), (BUDS, MIC))
+
+    def test_picking_the_paired_speaker_clears_the_override(self):
+        self.r.choose(LAPTOP, "output", BUDS)
+        self.r.choose(LAPTOP, "output", SPEAKERS)
+        self.assertNotIn("output", self.r.state["screens"][LAPTOP])
+
+
+class SelfHealing(RouterTest):
+    def test_recreated_speaker_is_found_by_name(self):
+        new = dev("{0.0.0.00000000}.{new-benq}", "3 - BenQ GW2480 (AMD High Definition Audio Device)")
+        self.r.outputs = [d for d in OUTPUTS if d["id"] != BENQ_SPK] + [new]
+        self.refresh()
+        self.assertEqual(self.target(BENQ)[0], new["id"])
+
+    def test_two_same_named_speakers_are_not_guessed(self):
+        a = dev("{a}", "3 - BenQ GW2480 (AMD High Definition Audio Device)")
+        b = dev("{b}", "4 - BenQ GW2480 (AMD High Definition Audio Device)")
+        self.r.outputs = [d for d in OUTPUTS if d["id"] != BENQ_SPK] + [a, b]
+        self.refresh()
+        self.assertIsNone(self.target(BENQ)[0])
+
+    def test_screen_on_another_port_is_matched_by_model(self):
+        moved = [dict(m, key=m["key"].replace("\\0001", "\\0002")) if m["pnp"] == "BNQ78E7" else dict(m)
+                 for m in EXTENDED]
+        with mock.patch.object(af, "list_monitors", lambda: [dict(m) for m in moved]):
+            self.refresh()
+        self.assertIn(BENQ, dict(self.r.screens))
+        self.assertEqual(self.r.device_to_key[r"\\.\DISPLAY2"], BENQ)
+
+    def test_twin_monitors_are_not_guessed(self):
+        moved = [dict(m, key=m["key"].replace("\\0001", "\\0002")) if m["pnp"] == "BNQ78E7" else dict(m)
+                 for m in EXTENDED]
+        twin = dict(moved[1], key=BENQ.replace("\\0001", "\\0003"), device=r"\\.\DISPLAY3")
+        with mock.patch.object(af, "list_monitors", lambda: [dict(m) for m in moved + [twin]]):
+            self.refresh()
+        self.assertNotIn(BENQ, dict(self.r.screens))
+
+
+class DuplicateMode(RouterTest):
+    def setUp(self):
+        super().setUp()
+        members = sorted([LAPTOP, BENQ])
+        self.dup_key = af.DUPLICATE + "|".join(members)
+        self.dup = dict(EXTENDED[0], key=self.dup_key, pnp="", members=members)
+
+    def use_duplicate(self):
+        with mock.patch.object(af, "list_monitors", lambda: [dict(self.dup)]):
+            self.refresh()
+
+    def test_duplicated_screens_are_one_screen_on_the_external_speaker(self):
+        self.use_duplicate()
+        self.assertEqual(self.r.screens, [(self.dup_key, "BenQ GW2480 + Laptop screen")])
+        self.assertEqual(self.target(self.dup_key), (BENQ_SPK, MIC))
+
+    def test_duplicate_picks_are_kept_apart_from_extended(self):
+        self.use_duplicate()
+        self.r.choose(self.dup_key, "output", SPEAKERS)
+        self.r.set_volume(self.dup_key, 70)
+        self.refresh()   # back to extended
+        self.assertEqual(self.target(BENQ), (BENQ_SPK, MIC))
+        self.assertIsNone(self.r.volume(BENQ))
+        self.use_duplicate()
+        self.assertEqual(self.target(self.dup_key)[0], SPEAKERS)
+
+
+class Volume(RouterTest):
+    def setUp(self):
+        super().setUp()
+        self.applied = []
+        patcher = mock.patch.object(af, "set_app_volume", lambda info, level: self.applied.append((info["n"], level)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.game = {"n": "game", "endpoints": {BUDS}, "sessions": []}
+        self.video = {"n": "video", "endpoints": {BUDS}, "sessions": []}
+
+    def apply(self, pid, info, key):
+        self.r._apply_volume(pid, info["n"], key, info)
+
+    def test_unset_screen_leaves_apps_alone(self):
+        self.apply(1, self.game, LAPTOP)
+        self.assertEqual(self.applied, [])
+
+    def test_each_screen_level_even_on_the_same_headphones(self):
+        self.r.set_volume(LAPTOP, 40)
+        self.r.set_volume(BENQ, 80)
+        self.apply(1, self.game, LAPTOP)
+        self.apply(2, self.video, BENQ)
+        self.assertEqual(self.applied, [("game", 40), ("video", 80)])
+
+    def test_only_reapplied_when_something_changes(self):
+        self.r.set_volume(LAPTOP, 40)
+        self.apply(1, self.game, LAPTOP)
+        self.apply(1, self.game, LAPTOP)                  # nothing changed: in-app sliders stay usable
+        self.r.set_volume(LAPTOP, 55)
+        self.apply(1, self.game, LAPTOP)                  # level changed
+        self.apply(1, dict(self.game, endpoints={SPEAKERS}), LAPTOP)   # moved device
+        self.assertEqual(self.applied, [("game", 40), ("game", 55), ("game", 55)])
+
+    def test_moving_window_takes_the_new_screen_level(self):
+        self.r.set_volume(LAPTOP, 40)
+        self.r.set_volume(BENQ, 80)
+        self.apply(2, self.video, BENQ)
+        self.apply(2, self.video, LAPTOP)
+        self.assertEqual(self.applied, [("video", 80), ("video", 40)])
+
+    def test_back_to_apps_own_volume_restores_100_once(self):
+        self.r.set_volume(LAPTOP, 70)
+        self.apply(1, self.game, LAPTOP)
+        self.r.set_volume(LAPTOP, None)
+        self.apply(1, self.game, LAPTOP)
+        self.apply(1, self.game, LAPTOP)
+        self.assertEqual(self.applied, [("game", 70), ("game", 100)])
+
+
+class FakePolicy:
+    def __init__(self):
+        self.calls = []
+
+    def reset_all_apps(self):
+        self.calls.append("reset")
+
+    def set_app_device(self, pid, device_id, flow=af.E_RENDER):
+        self.calls.append(("set", pid, device_id, flow))
+
+
+class FailingPolicy(FakePolicy):
+    def set_app_device(self, pid, device_id, flow=af.E_RENDER):
+        raise OSError(-2147024809, "The parameter is incorrect")
+
+
+class Switching(RouterTest):
+    def test_device_gone_mid_switch_is_quiet_and_rechecks(self):
+        self.r.policy = FailingPolicy()
+        self.r.dev_refresh = 99.0
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: []):
+            ok = self.r._route(1, "Spotify.exe", OUTPUTS[1])
+        self.assertFalse(ok)
+        self.assertEqual(self.r.dev_refresh, 0.0)
+        self.assertEqual(self.notes, [])
+
+    def test_real_failure_notifies_once(self):
+        self.r.policy = FailingPolicy()
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS)):
+            self.r._route(1, "Spotify.exe", OUTPUTS[1])
+            self.r._route(1, "Spotify.exe", OUTPUTS[1])
+        self.assertEqual(len(self.notes), 1)
+
+    def test_missing_speaker_notifies_after_grace_period_only_when_connected(self):
+        clock = [1000.0]
+        with mock.patch.object(af.time, "monotonic", lambda: clock[0]):
+            self.r._speaker_missing(BENQ, "Spotify.exe")
+            clock[0] += 10
+            self.r._speaker_missing(BENQ, "Spotify.exe")
+            self.assertEqual(self.notes, [])
+            clock[0] += 25
+            self.r._speaker_missing(BENQ, "Spotify.exe")
+            self.r._speaker_missing(BENQ, "Spotify.exe")
+            self.assertEqual(len(self.notes), 1)
+            self.notes.clear()
+            self.r.screens = [s for s in self.r.screens if s[0] != BENQ]   # unplugged
+            self.r.missing_since.clear()
+            self.r.missing_notified.clear()
+            self.r._speaker_missing(BENQ, "Spotify.exe")
+            clock[0] += 100
+            self.r._speaker_missing(BENQ, "Spotify.exe")
+        self.assertEqual(self.notes, [])
+
+
+class PauseQuitRestart(RouterTest):
+    def run_router(self):
+        self.r.tick = lambda: self.ticks.append(1)
+        self.r.cfg["poll_seconds"] = 0.02
+        self.ticks = []
+        policy = FakePolicy()
+        t = threading.Thread(target=self.r.run)
+        with mock.patch.object(af, "PolicyConfig", lambda: policy), \
+                mock.patch.object(af, "list_sessions", lambda flow=af.E_RENDER: {}):
+            t.start()
+            time.sleep(0.15)
+            return t, policy
+
+    def stop(self, t):
+        self.r.stop_event.set()
+        self.r.wake.set()
+        t.join(3)
+
+    def test_pause_resets_and_stops_switching_resume_continues(self):
+        t, policy = self.run_router()
+        self.r.set_paused(True)
+        time.sleep(0.15)
+        n = len(self.ticks)
+        time.sleep(0.15)
+        self.assertEqual(len(self.ticks), n)
+        self.assertEqual(policy.calls.count("reset"), 1)
+        self.r.set_paused(False)
+        time.sleep(0.15)
+        self.assertGreater(len(self.ticks), n)
+        self.stop(t)
+
+    def test_quit_resets_but_restart_does_not(self):
+        t, policy = self.run_router()
+        self.stop(t)
+        self.assertEqual(policy.calls.count("reset"), 1)
+        self.r.stop_event.clear()
+        self.r.restarting = True
+        t, policy = self.run_router()
+        self.stop(t)
+        self.assertEqual(policy.calls.count("reset"), 0)
+
+
+class ExtensionListener(unittest.TestCase):
+    def setUp(self):
+        logging.disable(logging.CRITICAL)
+        self.addCleanup(logging.disable, logging.NOTSET)
+        self.store = af.AudibleStore()
+        self.server = af.start_extension_listener(self.store, 0)   # any free port
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def post(self, origin):
+        body = json.dumps({"browser": "Test", "windows": [{"windowId": 1, "activeTitle": "YouTube"}]}).encode()
+        headers = {"Content-Type": "text/plain", **({"Origin": origin} if origin else {})}
+        url = f"http://127.0.0.1:{self.server.server_address[1]}/audible"
+        try:
+            return urllib.request.urlopen(urllib.request.Request(url, data=body, headers=headers)).status
+        except urllib.error.HTTPError as e:
+            return e.code
+
+    def test_web_pages_and_unlabelled_requests_are_rejected(self):
+        self.assertEqual(self.post("https://evil.example"), 403)
+        self.assertEqual(self.post(None), 403)
+        self.assertEqual(self.store.windows, {})
+
+    def test_extension_reports_are_accepted(self):
+        self.assertEqual(self.post("chrome-extension://abcdefghijklmnop"), 204)
+        self.assertEqual(len(self.store.windows), 1)
+
+
+class TrayMenu(RouterTest):
+    def build(self):
+        import pystray
+        captured = {}
+
+        class FakeIcon:
+            def __init__(self, name, image, title, menu):
+                captured["menu"], captured["icon"] = menu, self
+
+            def run(self):
+                pass
+
+            def update_menu(self):
+                pass
+
+            def stop(self):
+                captured["stopped"] = True
+
+        done = threading.Thread(target=lambda: None)
+        done.start()
+        with mock.patch.object(pystray, "Icon", FakeIcon):
+            af.run_tray(self.r, done)
+        self.captured = captured
+        return captured["menu"]
+
+    @staticmethod
+    def item(menu, text):
+        return next(i for i in menu.items if i.text.startswith(text))
+
+    def test_top_level_layout(self):
+        texts = [i.text for i in self.build().items]
+        self.assertEqual(texts, ["BenQ GW2480", "Laptop screen", "- - - -", "Paused", "More", "Quit"])
+
+    def test_volume_submenu_sets_and_clears_the_level(self):
+        menu = self.build()
+        volume = self.item(self.item(menu, "BenQ").submenu, "Volume").submenu
+        self.item(volume, "40%")(None)
+        self.assertEqual(self.r.volume(BENQ), 40)
+        self.assertEqual(self.item(self.item(menu, "BenQ").submenu, "Volume").text, "Volume (40%)")
+        self.item(volume, "App's own")(None)
+        self.assertIsNone(self.r.volume(BENQ))
+
+    def test_output_submenu_ticks_the_device_in_use(self):
+        menu = self.build()
+        output = self.item(self.item(menu, "Laptop").submenu, "Output").submenu
+        self.assertEqual([i.text for i in output.items if i.checked], ["Speakers (Realtek(R) Audio)"])
+
+    def test_more_holds_the_rare_items_and_restart_works(self):
+        menu = self.build()
+        more = self.item(menu, "More").submenu
+        self.assertEqual([i.text for i in more.items], ["Open log", "Open config file", "Reload config", "Restart"])
+        self.item(more, "Restart")(self.captured["icon"])
+        self.assertTrue(self.r.restarting)
+        self.assertTrue(self.captured.get("stopped"))
+
+
+if __name__ == "__main__":
+    unittest.main()

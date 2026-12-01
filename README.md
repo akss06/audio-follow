@@ -191,6 +191,14 @@ Right-click the tray icon → **More** → **Reload config** after editing.
 - **Undo everything:** Settings → System → Sound → Volume mixer → **Reset** puts every app back
   on the default output.
 
+## Development
+
+`requirements.txt` pins the versions Audio Follow is tested with. The tests use fake screens,
+devices and apps, so they don't switch any real audio or touch your config:
+```
+python -m unittest discover -s tests -v
+```
+
 ## Licence
 
 MIT, see [LICENSE](LICENSE).
