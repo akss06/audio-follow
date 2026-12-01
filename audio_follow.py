@@ -368,14 +368,34 @@ def _pnp_code(monitor_key):
     return parts[1] if len(parts) > 1 else ""
 
 
+_builtin = {}   # model code -> is it a built-in laptop panel
+
+
+def is_builtin_screen(pnp):
+    """Laptop panels connect internally (eDP/LVDS), which Windows reports as output technology 0x80000000."""
+    if pnp not in _builtin:
+        try:
+            import win32com.client
+            wmi = win32com.client.GetObject(r"winmgmts:root\wmi")
+            for c in wmi.ExecQuery("SELECT InstanceName, VideoOutputTechnology FROM WmiMonitorConnectionParams"):
+                code = c.InstanceName.split("\\")[1]   # DISPLAY\SDC4161\... -> SDC4161
+                _builtin[code] = (c.VideoOutputTechnology & 0xFFFFFFFF) == 0x80000000
+        except Exception:
+            pass
+        _builtin.setdefault(pnp, False)
+    return _builtin[pnp]
+
+
 def screen_title(m):
     if not m["pnp"]:
         return m["label"]
-    return monitor_name(m["pnp"]) or "Laptop screen"
+    if is_builtin_screen(m["pnp"]):
+        return "Laptop screen"
+    return monitor_name(m["pnp"]) or f"Screen [{m['pnp']}]"
 
 
 def describe_monitor(m):
-    bits = [m["label"]]
+    bits = [screen_title(m)]
     if m["pnp"]:
         bits.append(f"[{m['pnp']}]")
     bits.append(f"{m['width']}x{m['height']} at ({m['x']},{m['y']})")
@@ -499,7 +519,10 @@ class AudibleStore:
             for k in [k for k in self.windows if k[0] == browser and k not in keys]:
                 del self.windows[k]
                 self.first_seen.pop(k, None)
+            first = browser not in self.updated
             self.updated[browser] = now
+        if first:
+            log.info("Browser extension connected: %s", browser)
         self.on_update()   # a tab started/stopped playing -> re-check right away
 
     def audible(self):
@@ -513,26 +536,42 @@ class AudibleStore:
 
 def start_extension_listener(store, port):
     class Handler(BaseHTTPRequestHandler):
-        def _ok(self):
+        def _from_extension(self):
+            # Browsers stamp every request with its origin. Only extensions have chrome-extension://
+            # (Chrome, Edge, Brave...), so a web page can't feed us fake "this window is playing" reports.
+            origin = self.headers.get("Origin", "")
+            if origin.startswith("chrome-extension://"):
+                return origin
+            log.debug("Ignored a report from %r (not a browser extension)", origin)
+            self.send_response(403)
+            self.end_headers()
+            return None
+
+        def _ok(self, origin):
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
 
         def do_OPTIONS(self):
-            self._ok()
+            origin = self._from_extension()
+            if origin:
+                self._ok(origin)
 
         def do_POST(self):
             if self.path != "/audible":
                 self.send_response(404)
                 self.end_headers()
                 return
+            origin = self._from_extension()
+            if not origin:
+                return
             try:
                 n = min(int(self.headers.get("Content-Length", 0)), 200_000)
                 store.update(json.loads(self.rfile.read(n) or b"{}"))
             except Exception:
                 pass
-            self._ok()
+            self._ok(origin)
 
         def log_message(self, *args):
             pass
@@ -1084,7 +1123,8 @@ def run_setup():
     if not devs:
         print("No active audio outputs found. Is the monitor connected over HDMI?")
         return
-    print("Tip: a code like [BNQ....] means BenQ; the other screen is the laptop's built-in panel.\n")
+    print("Tip: pick the speakers each screen plays through. A monitor's own speakers are usually listed\n"
+          "under its name (via HDMI/DisplayPort); a laptop's are usually 'Speakers (...)'.\n")
 
     cfg = load_config()
     cfg["monitors"] = {}

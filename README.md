@@ -1,13 +1,28 @@
 # Audio Follow
 
-App audio follows the screen its window is on. Spotify on the monitor plays from the
-monitor's speakers. Drag it to the laptop and it switches to the laptop speakers.
+A Windows tray app that makes each app's sound (and mic) follow the screen its window is on.
+Drag Spotify to your monitor and it plays from the monitor's speakers; drag it back to the
+laptop and it switches to the laptop speakers, within a few milliseconds of dropping it.
+Each screen's speaker and mic can be picked from the tray, including Bluetooth headphones.
+
+**Needs:** Windows 10 (21H2 or newer) or Windows 11, Python 3.10+, and screens with their own
+speakers (e.g. a monitor's built-in speakers over HDMI/DisplayPort) or headphones to pick.
+
+**Know before you install:**
+- It uses an undocumented Windows API (the same one EarTrumpet and Volume mixer's per-app
+  settings use). A future Windows update could change it; the app then shows an error on start.
+- Windows gives each program one output, so all Chrome windows share one speaker. See
+  [Browsers](#how-each-case-is-handled).
+- Calling apps and games only follow if their own device setting is on Default (see below).
 
 ## Setup (one time)
 
 1. **Python 3.10+.** If `python --version` doesn't work in a terminal, install it from
    python.org and tick **"Add python.exe to PATH"** during install.
-2. **Make a folder**, e.g. `Documents\AudioFollow`, and put everything from this zip in it.
+2. **Get the code:** clone this repo or download it as a zip, into a folder **outside
+   Documents and Desktop** (e.g. `C:\Tools\AudioFollow`). If Windows Defender's
+   *Controlled Folder Access* (ransomware protection) is on, it silently blocks the background
+   app from writing in those folders.
 3. Open a terminal in that folder and install the packages:
    ```
    pip install -r requirements.txt
@@ -16,12 +31,17 @@ monitor's speakers. Drag it to the laptop and it switches to the laptop speakers
    ```
    python audio_follow.py --setup
    ```
-   - Screen with a `[BNQ...]` code = BenQ GW2480 → pick **BenQ GW2480 (AMD High Definition Audio Device)**
-   - The other screen = laptop panel → pick the laptop **Speakers (Realtek...)**
-5. **Browser helper (for browser audio):** open `chrome://extensions` (or `edge://extensions`),
+   For each screen, pick the speakers it plays through: a monitor's own speakers are usually
+   listed under the monitor's name, a laptop's as `Speakers (...)`. Press Enter to skip a screen.
+5. **Start with Windows, plus a desktop shortcut:**
+   ```
+   python audio_follow.py --install
+   ```
+6. **Browser helper (for browser audio):** open `chrome://extensions` (or `edge://extensions`),
    turn on **Developer mode**, click **Load unpacked**, and pick the `browser_extension` folder.
    It's two short files you can read. It only reports which window is playing sound and
-   that window's tab title, and only to `127.0.0.1` (your own PC).
+   that window's tab title, and only to `127.0.0.1` (your own PC). The app only accepts these
+   reports from browser extensions, not from web pages.
 
 ## Test it
 
@@ -29,9 +49,9 @@ monitor's speakers. Drag it to the laptop and it switches to the laptop speakers
 python audio_follow.py --console
 ```
 Play something in Spotify and drag its window between screens. You should see a line like
-`Spotify.exe (pid 1234) -> BenQ GW2480 ... (3 ms)` and hear the sound move as soon as you
-drop the window.
-Try the same with a YouTube tab in a browser window.
+`Spotify.exe (pid 1234) -> <your monitor's speakers> (3 ms)` and hear the sound move as soon
+as you drop the window. Try the same with a YouTube tab in a browser window; with the helper
+loaded, the log also says `Browser extension connected`.
 
 ## Run it in the background
 
@@ -47,6 +67,10 @@ Volume mixer → Reset), so nothing stays stuck on Audio Follow's last choice. T
 per-app devices you set by hand in Volume mixer. Unpausing re-routes everything straight away.
 If Audio Follow crashes or Windows shuts down with it running, apps keep their last device
 until it starts again.
+
+Moved the folder or upgraded Python? Run `python audio_follow.py --install` again, or the
+shortcuts point to nothing. Tray picks and remembered screens are stored in
+`%LOCALAPPDATA%\AudioFollow\audio_follow_state.json`, the log next to it.
 
 ## Picking speakers and mics per screen
 
@@ -88,15 +112,6 @@ is on Default. Do this once for each, for both speaker and mic:
 Some apps only pick up a new mic when the next call or recording starts. Rejoin if a mic
 change mid-call doesn't take.
 
-**Start with Windows, plus a desktop shortcut:**
-```
-python audio_follow.py --install
-```
-This creates both shortcuts for the current folder and Python. Run it again after moving the
-folder or upgrading Python, otherwise the old shortcuts point to nothing.
-Tray picks and remembered screens are stored in
-`%LOCALAPPDATA%\AudioFollow\audio_follow_state.json`.
-
 ## How each case is handled
 
 **Browsers.** With the helper extension, browser audio follows the window that's actually
@@ -107,7 +122,9 @@ Windows can only send one app's sound to one output, and all tabs share one audi
 Windows remembers each app's speaker by its program file, so every Chrome window, profile or
 extra instance (all the same `chrome.exe`) shares one output. To get two browser windows
 playing on different speakers at the same time, use a second browser installed elsewhere for
-the monitor (e.g. Edge there, Chrome on the laptop).
+the monitor (e.g. Edge there, Chrome on the laptop). For calls in the browser there's an
+easier way: Meet, Zoom, Teams and Discord on the web have their own speaker setting, so pick
+your headphones there and the call stays on them while the rest of the browser follows windows.
 
 **Minimised apps.** These follow the screen they'll restore to.
 
@@ -143,7 +160,7 @@ Right-click the tray icon → **Reload config** after editing.
   update can break it; the app then shows an error on start.
 - **Browser follows the focused window, not the playing one:** the helper isn't reaching the
   app. Check it's loaded in `chrome://extensions` and that the log says
-  `Listening for the browser extension`.
+  `Listening for the browser extension` and, once a tab plays sound, `Browser extension connected`.
 - **Tray notifications:** you get one if a switch fails while the device is still connected,
   or if a connected screen's speaker has been missing for 30 seconds while an app needs it.
   An unplugged screen doesn't trigger anything.
@@ -156,3 +173,7 @@ Right-click the tray icon → **Reload config** after editing.
   same name and logs `Paired speaker ... was replaced by Windows`. Run `--setup` to save it.
 - **Undo everything:** Settings → System → Sound → Volume mixer → **Reset** puts every app back
   on the default output.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
