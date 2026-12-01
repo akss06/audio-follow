@@ -104,13 +104,10 @@ playing, not just the focused one. Example: YouTube playing in a window on the m
 you type in another browser window on the laptop. The sound stays on the monitor.
 If two windows of the *same* browser play at once, the one that started most recently wins.
 Windows can only send one app's sound to one output, and all tabs share one audio process.
-To get two browser windows playing on different speakers at the same time, use a second
-browser for the monitor (e.g. Edge there, Chrome on the laptop), or a separate Chrome instance:
-```
-chrome.exe --user-data-dir="%LOCALAPPDATA%\ChromeMonitor"
-```
-(That's a separate Chrome with its own login. Normal Chrome profiles share one process, so
-they won't work for this.)
+Windows remembers each app's speaker by its program file, so every Chrome window, profile or
+extra instance (all the same `chrome.exe`) shares one output. To get two browser windows
+playing on different speakers at the same time, use a second browser installed elsewhere for
+the monitor (e.g. Edge there, Chrome on the laptop).
 
 **Minimised apps.** These follow the screen they'll restore to.
 
