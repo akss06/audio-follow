@@ -204,6 +204,71 @@ class AutoPairing(RouterTest):
         self.assertIn("BenQ GW2480 speakers", self.notes[0])
 
 
+class FakeResponse:
+    def __init__(self, payload):
+        self.body = json.dumps(payload).encode()
+
+    def read(self, n=-1):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def release(tag, url=None):
+    return lambda req, timeout=None: FakeResponse(
+        {"tag_name": tag, "html_url": url or f"{af.RELEASE_PAGES}tag/{tag}"})
+
+
+class UpdateNotice(RouterTest):
+    def check(self, urlopen):
+        with mock.patch.object(af.urllib.request, "urlopen", urlopen), \
+                mock.patch.object(af, "__version__", "1.1.0"):
+            self.r.check_for_update()
+
+    def test_versions_compare_as_numbers(self):
+        self.assertGreater(af.version_tuple("v1.10.0"), af.version_tuple("1.9.9"))
+
+    def test_newer_release_shows_in_menu_and_notifies_once(self):
+        self.check(release("v1.2.0"))
+        self.check(release("v1.2.0"))   # next day: still offered in the menu, but no second notification
+        self.assertEqual(self.r.update["version"], "1.2.0")
+        self.assertEqual(len(self.notes), 1)
+
+    def test_same_or_older_release_is_ignored(self):
+        self.check(release("v1.1.0"))
+        self.check(release("v1.0.0"))
+        self.assertIsNone(self.r.update)
+        self.assertEqual(self.notes, [])
+
+    def test_links_outside_this_repo_are_never_offered(self):
+        self.check(release("v9.0.0", url="https://evil.example/download"))
+        self.assertIsNone(self.r.update)
+
+    def test_offline_or_broken_replies_are_quiet(self):
+        def offline(req, timeout=None):
+            raise OSError("no internet")
+        self.check(offline)
+        self.check(lambda req, timeout=None: FakeResponse({"message": "API rate limit exceeded"}))
+        self.assertIsNone(self.r.update)
+        self.assertEqual(self.notes, [])
+
+    def test_switched_off_means_no_request(self):
+        self.r.cfg["check_for_updates"] = False
+        calls = []
+        self.check(lambda req, timeout=None: calls.append(req))
+        self.assertEqual(calls, [])
+
+    def test_request_carries_no_personal_details(self):
+        seen = []
+        self.check(lambda req, timeout=None: seen.append(req) or FakeResponse({"tag_name": "v1.0.0", "html_url": ""}))
+        self.assertEqual(seen[0].full_url, af.RELEASES_API)
+        self.assertEqual(seen[0].get_header("User-agent"), "AudioFollow/1.1.0")
+
+
 class Settings(unittest.TestCase):
     def test_old_settings_file_is_moved_to_appdata(self):
         import tempfile
@@ -508,6 +573,25 @@ class TrayMenu(RouterTest):
         self.assertEqual(texts, ["BenQ GW2480", "Laptop screen", "- - - -", "Start with Windows",
                                  "Paused", "More", "Quit"])
 
+    def test_update_item_appears_at_the_top_only_when_there_is_one(self):
+        self.assertFalse(self.build().items[0].text.startswith("Update"))
+        self.r.update = {"version": "1.2.0", "url": af.RELEASE_PAGES + "tag/v1.2.0"}
+        menu = self.build()
+        self.assertEqual(menu.items[0].text, "Update available (1.2.0)")
+        opened = []
+        with mock.patch.object(af.webbrowser, "open", opened.append):
+            menu.items[0](self.captured["icon"])
+        self.assertEqual(opened, [af.RELEASE_PAGES + "tag/v1.2.0"])
+
+    def test_check_for_updates_checkbox(self):
+        menu = self.build()
+        box = self.item(self.item(menu, "More").submenu, "Check for updates")
+        self.assertTrue(box.checked)
+        with mock.patch.object(af, "save_config", lambda cfg: None):
+            box(self.captured["icon"])
+        self.assertFalse(self.r.cfg["check_for_updates"])
+        self.assertFalse(box.checked)
+
     def test_welcome_message_only_on_first_run(self):
         self.build()
         self.assertNotIn("notices", self.captured)
@@ -550,7 +634,7 @@ class TrayMenu(RouterTest):
     def test_more_holds_the_rare_items_and_restart_works(self):
         menu = self.build()
         more = self.item(menu, "More").submenu
-        self.assertEqual([i.text for i in more.items], ["Open log", "Restart"])
+        self.assertEqual([i.text for i in more.items], ["Check for updates", "Open log", "Restart"])
         self.item(more, "Restart")(self.captured["icon"])
         self.assertTrue(self.r.restarting)
         self.assertTrue(self.captured.get("stopped"))

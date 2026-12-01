@@ -39,6 +39,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+import webbrowser
 import winreg
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -80,6 +82,14 @@ LEGACY_CONFIG_PATH = os.path.join(BASE_DIR, "audio_follow_config.json")   # wher
 STATE_PATH = os.path.join(DATA_DIR, "audio_follow_state.json")
 LOG_PATH = os.path.join(DATA_DIR, "audio_follow.log")
 APP_NAME = "Audio Follow"
+__version__ = "1.1.0"   # bump for every GitHub release; release tags are "v" + this
+
+# Update notice: the newest GitHub release, checked about once a day. Only this repo's own
+# release pages are ever opened, whatever the reply says.
+RELEASES_API = "https://api.github.com/repos/akss06/audio-follow/releases/latest"
+RELEASE_PAGES = "https://github.com/akss06/audio-follow/releases/"
+UPDATE_FIRST_CHECK_SECONDS = 60
+UPDATE_CHECK_SECONDS = 24 * 3600
 
 CLSID_MMDeviceEnumerator = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
 E_RENDER = 0                 # output devices
@@ -135,6 +145,7 @@ DEFAULT_CONFIG = {
     "remember_last_screen": True,
     "extension_port": 47321,     # 0 disables the browser-extension listener
     "poll_seconds": 0.5,         # only for catching apps that just started playing; moves are instant
+    "check_for_updates": True,   # ask GitHub once a day whether a newer version exists
 }
 
 log = logging.getLogger("audio_follow")
@@ -160,6 +171,26 @@ def save_config(cfg):
     os.makedirs(DATA_DIR, exist_ok=True)
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+
+
+def version_tuple(v):
+    """"v1.10.0" -> (1, 10, 0), so versions compare as numbers, not text."""
+    return tuple(int(n) for n in re.findall(r"\d+", v)[:3])
+
+
+def latest_release():
+    """The newest GitHub release as {"version", "url"}, or None if it can't be checked right now."""
+    req = urllib.request.Request(RELEASES_API, headers={
+        "User-Agent": f"AudioFollow/{__version__}", "Accept": "application/vnd.github+json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read(200_000))
+    except (OSError, ValueError):   # offline, rate-limited, odd reply: just try again tomorrow
+        return None
+    tag, url = str(data.get("tag_name", "")), str(data.get("html_url", ""))
+    if not version_tuple(tag) or not url.startswith(RELEASE_PAGES):
+        return None
+    return {"version": tag.lstrip("v"), "url": url}
 
 
 def load_state():
@@ -806,6 +837,7 @@ class Router:
         self.notify = lambda msg: log.info("NOTICE: %s", msg)
         self.on_change = lambda: None   # set by the tray to rebuild its menu and tooltip
         self.last_summary = None
+        self.update = None              # {"version", "url"} when a newer release exists
 
     # -- per-screen output / mic
 
@@ -862,6 +894,49 @@ class Router:
         self.routed_in.clear()
         self.warned.clear()
         log.info("All apps back on Default (and 100% volume)")
+
+    # -- update notice
+
+    def check_for_update(self):
+        if not self.cfg.get("check_for_updates", True):
+            return
+        rel = latest_release()
+        if not rel or version_tuple(rel["version"]) <= version_tuple(__version__):
+            return
+        self.update = rel
+        self.on_change()   # shows "Update available" in the menu
+        if self.state.get("update_notified") != rel["version"]:   # one notification per new version
+            with _state_lock:
+                self.state["update_notified"] = rel["version"]
+                save_state(self.state)
+            log.info("Update available: %s", rel["version"])
+            self.notify(f"Audio Follow {rel['version']} is out. To get it, right-click the speaker icon "
+                        f"→ Update available.")
+
+    def set_update_checks(self, on):
+        """Tray "Check for updates" checkbox."""
+        self.cfg["check_for_updates"] = on
+        try:
+            save_config(self.cfg)
+        except OSError:
+            log.exception("Couldn't save the update setting")
+        if on:
+            threading.Thread(target=self.check_for_update, daemon=True).start()
+        else:
+            self.update = None
+        self.on_change()
+
+    def update_loop(self):
+        """Runs in its own thread: first check shortly after start, then about once a day."""
+        if self.stop_event.wait(UPDATE_FIRST_CHECK_SECONDS):
+            return
+        while True:
+            try:
+                self.check_for_update()
+            except Exception:
+                log.exception("Update check failed")
+            if self.stop_event.wait(UPDATE_CHECK_SECONDS):
+                return
 
     def choice(self, key, kind):
         return self.state["screens"].get(key, {}).get(kind)
@@ -1480,12 +1555,24 @@ def run_tray(router, worker):
                                      pystray.Menu(lambda key=key: volume_items(key)))))
                 for key, title in router.screens]
 
-    menu = pystray.Menu(lambda: screen_items() + [
+    def update_items():
+        """ "Update available (1.2.0)" at the top of the menu, only while a newer release exists."""
+        rel = router.update
+        if not rel:
+            return []
+        return [pystray.MenuItem(f"Update available ({rel['version']})",
+                                 lambda icon, item: webbrowser.open(rel["url"])),
+                pystray.Menu.SEPARATOR]
+
+    menu = pystray.Menu(lambda: update_items() + screen_items() + [
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Start with Windows", lambda icon, item: set_start_with_windows(not starts_with_windows()),
                          checked=lambda item: starts_with_windows()),
         pystray.MenuItem("Paused", toggle_pause, checked=lambda item: router.paused),
         pystray.MenuItem("More", pystray.Menu(   # rarely needed, kept out of the way
+            pystray.MenuItem("Check for updates",
+                             lambda icon, item: router.set_update_checks(not router.cfg.get("check_for_updates", True)),
+                             checked=lambda item: router.cfg.get("check_for_updates", True)),
             pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH)),
             pystray.MenuItem("Restart", restart),   # also how edits to the settings file take effect
         )),
@@ -1600,6 +1687,7 @@ def main():
         log.warning("Window hooks unavailable - falling back to polling")
     worker = threading.Thread(target=router.run, daemon=True)
     worker.start()
+    threading.Thread(target=router.update_loop, daemon=True).start()
 
     use_tray = not args.console
     if use_tray:

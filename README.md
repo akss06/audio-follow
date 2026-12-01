@@ -85,6 +85,9 @@ Some apps only pick up a new mic when the next call starts, so rejoin if a mic c
 - **Windows updates.** Audio Follow uses a part of Windows that Microsoft doesn't officially
   document (the same one EarTrumpet uses). A big Windows update could change it; Audio Follow
   then says so when it starts.
+- **New versions.** Once a day Audio Follow asks GitHub whether there's a newer version. If there
+  is, it tells you once, and **Update available** appears at the top of the menu (it opens the
+  download page). Nothing about you or your PC is sent. To turn it off: **More → Check for updates**.
 
 ## If something's not right
 
@@ -120,6 +123,7 @@ the tray icon → **More → Restart**. Advanced options:
 - `extension_port`: the browser helper's port (`0` turns it off; change it in
   `browser_extension/` too)
 - `poll_seconds`: how often it checks for apps that just started playing (window moves are instant)
+- `check_for_updates`: the daily new-version check (`true`/`false`, also in the tray under **More**)
 
 **How it works:** per-app speakers and mics are set with Windows' per-app audio endpoint API
 (`IAudioPolicyConfigFactory`), window moves come from WinEvent hooks, and the browser helper
@@ -138,6 +142,9 @@ pip install pyinstaller==6.22.3
 python build_exe.py
 ```
 `requirements.txt` pins the versions Audio Follow is tested with.
+
+**Releasing:** bump `__version__` in `audio_follow.py`, build, and publish a GitHub Release tagged
+`v<version>` with `AudioFollow-windows.zip` attached. Older copies then offer the update.
 
 ## Licence
 
