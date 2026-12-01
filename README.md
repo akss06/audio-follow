@@ -29,15 +29,7 @@ which window is playing and that tab's title, and only on your own PC.
 
 Right-click the speaker icon:
 
-```
-BenQ GW2480       >   Speakers > / Microphone > / Volume >
-Laptop screen     >
-----------------
-✓ Start with Windows
-  Paused
-  More            >
-  Quit
-```
+![The Audio Follow tray menu: each screen has Speakers, Microphone and Volume](docs/tray-menu.gif)
 
 - **Speakers**: where apps on that screen play. Pick headphones, another speaker, anything connected.
 - **Microphone**: what apps on that screen record from. *Automatic* uses your headset's mic when

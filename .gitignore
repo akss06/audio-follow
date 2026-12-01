@@ -1,4 +1,6 @@
 __pycache__/
+# raw demo recordings (only the small docs/ copies belong in the repo)
+*.mp4
 # exe build output (python build_exe.py)
 build/
 dist/
