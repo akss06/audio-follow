@@ -1,0 +1,1186 @@
+"""
+Audio Follow
+------------
+Sends each app's sound to the speakers paired with the screen its window is on.
+Drag Spotify to the monitor -> it plays on the monitor. Drag it back -> laptop speakers.
+
+How it works (every ~1 second):
+  1. List every app that has an audio session (Windows Core Audio, via pycaw).
+  2. Work out which window that sound belongs to:
+       - browsers: the browser window that's actually playing (reported by the
+         small companion extension), most recent one wins
+       - everything else: the app's focused window, else its biggest window,
+         else its minimised window (minimised windows still remember their screen)
+       - no window at all (closed to tray): the screen it was last seen on
+  3. Switch the app to that screen's output and mic through Windows' per-app audio
+     endpoint API (as EarTrumpet does). Each screen's output/mic can be picked from the
+     tray; a picked Bluetooth headset falls back to the paired speakers when disconnected.
+  4. If an app ignores the switch (some only change device on restart), you get a
+     tray notification - or, for apps you list in "restart_to_switch", it restarts
+     them automatically so they come back on the right speakers.
+
+Usage:
+  python audio_follow.py --setup     pair each screen with a speaker (run once)
+  python audio_follow.py --console   run with live logs in the terminal (for testing)
+  pythonw audio_follow.py            run silently in the system tray
+  python audio_follow.py --list      just print detected screens and speakers
+"""
+
+import argparse
+import ctypes
+import json
+import logging
+import logging.handlers
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import winreg
+from ctypes import wintypes
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import psutil
+import win32api
+import win32con
+import win32event
+import win32gui
+import win32process
+import winerror
+
+import comtypes
+from comtypes import CLSCTX_ALL, GUID
+
+try:
+    from pycaw.pycaw import (AudioUtilities, IAudioSessionControl2,
+                             IAudioSessionManager2, IMMDeviceEnumerator)
+except ImportError:  # older/newer pycaw layouts
+    from pycaw.utils import AudioUtilities
+    from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
+    from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+
+
+# ---------------------------------------------------------------- paths & constants
+
+if getattr(sys, "frozen", False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+CONFIG_PATH = os.path.join(BASE_DIR, "audio_follow_config.json")
+# Files written while running live outside Documents: Defender's Controlled Folder Access
+# blocks pythonw.exe from writing there, and logging fails silently when it does.
+DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or BASE_DIR, "AudioFollow")
+STATE_PATH = os.path.join(DATA_DIR, "audio_follow_state.json")
+LOG_PATH = os.path.join(DATA_DIR, "audio_follow.log")
+APP_NAME = "Audio Follow"
+
+CLSID_MMDeviceEnumerator = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+E_RENDER = 0                 # output devices
+E_CAPTURE = 1                # microphones
+DEVICE_STATE_ACTIVE = 0x1
+DEVICE_REFRESH_SECONDS = 2   # how quickly a connected/disconnected headset is noticed
+# Endpoint property keys (lower-cased "{fmtid} pid", as pycaw stores them)
+PKEY_ENUMERATOR_NAME = "{a45c254e-df1c-4efd-8020-67d146a850e0} 24"   # "HDAUDIO", "BTHENUM", ...
+PKEY_PARENT_NAME = "{b3f8fa53-0004-438e-9003-51a46e139bfc} 6"        # "SOUNDPEATS Air6 HS Hands-Free"
+SESSION_ACTIVE = 1
+SESSION_EXPIRED = 2
+MONITORINFOF_PRIMARY = 0x1
+DWMWA_CLOAKED = 14
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+
+# Window events (so we react the moment a window is dropped, instead of waiting for a poll)
+EVENT_SYSTEM_FOREGROUND = 0x0003
+EVENT_SYSTEM_MOVESIZESTART = 0x000A
+EVENT_SYSTEM_MOVESIZEEND = 0x000B
+EVENT_SYSTEM_MINIMIZEEND = 0x0017
+EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+WINEVENT_OUTOFCONTEXT = 0x0000
+WINEVENT_SKIPOWNPROCESS = 0x0002
+OBJID_WINDOW = 0
+COALESCE_SECONDS = 0.05      # bundle a burst of window events into one check
+MAX_DRAG_SECONDS = 30        # safety net if a "drag ended" event is ever missed
+
+STUCK_SECONDS = 4           # app still playing on the old speakers this long after a switch = stuck
+EXTENSION_MAX_AGE = 75       # seconds; extension heartbeats every 30s
+
+BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe"}
+
+# When walking up from an audio process to find "its" window, stop at these.
+# (Otherwise a windowless helper launched from Explorer/Steam would follow
+# the Explorer/Steam window instead.)
+STOP_PARENTS = {
+    "explorer.exe", "svchost.exe", "services.exe", "wininit.exe", "winlogon.exe",
+    "sihost.exe", "steam.exe", "steamwebhelper.exe", "epicgameslauncher.exe",
+    "galaxyclient.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+    "windowsterminal.exe", "conhost.exe", "python.exe", "pythonw.exe",
+}
+MAX_PARENT_HOPS = 4
+
+DEFAULT_CONFIG = {
+    "monitors": {},              # monitor key -> paired speaker
+    "ignore": [],                # exe names to never touch, e.g. ["Discord.exe"]
+    "restart_to_switch": [],     # exe names that may be auto-restarted if they ignore a switch, e.g. ["foobar2000.exe"]
+    "remember_last_screen": True,
+    "extension_port": 47321,     # 0 disables the browser-extension listener
+    "poll_seconds": 0.5,         # only for catching apps that just started playing; moves are instant
+}
+
+log = logging.getLogger("audio_follow")
+
+
+# ---------------------------------------------------------------- config & state
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    return cfg
+
+
+def save_config(cfg):
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def load_state():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"last_screen": {}}
+
+
+_state_lock = threading.RLock()  # the tray menu and the router both change and save state
+
+
+def save_state(state):
+    try:
+        with _state_lock, open(STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except Exception:
+        log.exception("Couldn't save state")
+
+
+# ---------------------------------------------------------------- audio devices & sessions
+
+def _enumerator():
+    return comtypes.CoCreateInstance(
+        CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
+
+
+def _active_endpoints(flow):
+    coll = _enumerator().EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
+    for i in range(coll.GetCount()):
+        yield coll.Item(i)
+
+
+def list_devices(flow=E_RENDER):
+    """
+    Active outputs (E_RENDER) or mics (E_CAPTURE):
+    [{id, name, bluetooth, hands_free, base}] where `base` is the physical device's name,
+    so a Bluetooth headset's "Headphones" output and "Headset" mic can be matched up.
+    """
+    out = []
+    for dev in _active_endpoints(flow):
+        dev_id = dev.GetId()
+        if dev_id not in _device_info:   # reading all properties is ~30 ms a device; they never change
+            _device_info[dev_id] = _read_device(dev, dev_id)
+        out.append(_device_info[dev_id])
+    return out
+
+
+_device_info = {}
+
+
+def _read_device(dev, dev_id):
+    d = {"id": dev_id, "name": dev_id, "bluetooth": False, "hands_free": False, "base": ""}
+    try:
+        ad = AudioUtilities.CreateDevice(dev)
+        d["name"] = ad.FriendlyName or dev_id
+        props = {str(k).lower(): v for k, v in (ad.properties or {}).items()}
+        enum = str(props.get(PKEY_ENUMERATOR_NAME) or "").upper()
+        d["bluetooth"] = enum.startswith("BTH")    # BTHENUM = music mode, BTHHFENUM = call mode
+        d["hands_free"] = enum == "BTHHFENUM"
+        base = str(props.get(PKEY_PARENT_NAME) or "").strip()
+        d["base"] = base.removesuffix("Hands-Free").strip()
+    except Exception:
+        pass
+    return d
+
+
+def _plain_name(name):
+    """ "2 - BenQ GW2480 (AMD ...)" -> "benq gw2480 (amd ...)": drop Windows' duplicate-numbering prefix."""
+    return re.sub(r"^\d+\s*-\s*", "", name).strip().lower()
+
+
+def default_device_id(flow):
+    try:
+        return _enumerator().GetDefaultAudioEndpoint(flow, 0).GetId()   # 0 = console role
+    except Exception:
+        return None
+
+
+def list_sessions(flow=E_RENDER):
+    """
+    Every app with an audio session on an output (or mic), and which device(s) it's on.
+    Returns {pid: {"endpoints": set(device ids), "active": set(device ids)}}
+    """
+    result = {}
+    for dev in _active_endpoints(flow):
+        try:
+            dev_id = dev.GetId()
+            mgr = dev.Activate(IAudioSessionManager2._iid_, CLSCTX_ALL, None)
+            mgr = mgr.QueryInterface(IAudioSessionManager2)
+            sessions = mgr.GetSessionEnumerator()
+        except Exception:
+            continue
+        for j in range(sessions.GetCount()):
+            try:
+                ctl = sessions.GetSession(j)
+                if ctl is None:
+                    continue
+                ctl2 = ctl.QueryInterface(IAudioSessionControl2)
+                pid = ctl2.GetProcessId()
+                state = ctl2.GetState()
+            except Exception:
+                continue  # multi-process or dying session
+            if not pid or state == SESSION_EXPIRED:  # pid 0 = Windows system sounds
+                continue
+            entry = result.setdefault(pid, {"endpoints": set(), "active": set()})
+            entry["endpoints"].add(dev_id)
+            if state == SESSION_ACTIVE:
+                entry["active"].add(dev_id)
+    return result
+
+
+class PolicyConfig:
+    """
+    Sets an app's output or mic directly through Windows' undocumented per-app endpoint
+    API (IAudioPolicyConfigFactory, as EarTrumpet does), in a few ms.
+    Must be created and used on the same COM-initialised thread.
+    """
+    CLASS_ID = "Windows.Media.Internal.AudioPolicyConfig"
+    # The interface's IID (and so its layout) changed in Windows 10 build 21390.
+    IID = "{ab3d4648-e242-459f-b02f-541c70306324}"
+    IID_OLD = "{2a59116d-6c4f-45e0-a74f-707e3fef9258}"
+    SET_PERSISTED_DEFAULT = 25   # vtable slot: IUnknown(3) + IInspectable(3) + 19 others
+    CLEAR_ALL_PERSISTED = 27     # after GetPersistedDefaultAudioEndpoint (26)
+    PREFIX = "\\\\?\\SWD#MMDEVAPI#"
+    SUFFIX = {E_RENDER: "#{e6327cad-dcec-4949-ae8a-991e976a79d2}",
+              E_CAPTURE: "#{2eef81be-33fa-4800-9670-1cd474972c3f}"}
+
+    def __init__(self):
+        self._combase = cb = ctypes.windll.combase
+        cb.WindowsCreateString.argtypes = [wintypes.LPCWSTR, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+        cb.WindowsCreateString.restype = ctypes.HRESULT
+        cb.WindowsDeleteString.argtypes = [ctypes.c_void_p]
+        cb.RoGetActivationFactory.argtypes = [ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+        cb.RoGetActivationFactory.restype = ctypes.HRESULT
+
+        iid = GUID(self.IID if sys.getwindowsversion().build >= 21390 else self.IID_OLD)
+        self._factory = ctypes.c_void_p()
+        name = self._hstring(self.CLASS_ID)
+        try:
+            cb.RoGetActivationFactory(name, ctypes.byref(iid), ctypes.byref(self._factory))
+        finally:
+            cb.WindowsDeleteString(name)
+        vtbl = ctypes.cast(self._factory, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        self._set = ctypes.WINFUNCTYPE(
+            ctypes.HRESULT, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_int, ctypes.c_void_p
+        )(vtbl[self.SET_PERSISTED_DEFAULT])
+        self._clear_all = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p)(vtbl[self.CLEAR_ALL_PERSISTED])
+
+    def reset_all_apps(self):
+        """Put every app's output and mic back on Default (same as Volume mixer -> Reset)."""
+        self._clear_all(self._factory)
+
+    def _hstring(self, s):
+        h = ctypes.c_void_p()
+        self._combase.WindowsCreateString(s, len(s), ctypes.byref(h))
+        return h
+
+    def set_app_device(self, pid, device_id, flow=E_RENDER):
+        """device_id like {0.0.0.00000000}.{guid} (output) or {0.0.1...} (mic). Raises OSError."""
+        h = self._hstring(self.PREFIX + device_id + self.SUFFIX[flow])
+        try:
+            for role in (0, 1, 2):   # console, multimedia, communications
+                self._set(self._factory, pid, flow, role, h)
+        finally:
+            self._combase.WindowsDeleteString(h)
+
+
+# ---------------------------------------------------------------- monitors & windows
+
+def list_monitors():
+    """[{key, device, label, pnp, width, height, x, y, primary}]"""
+    mons = []
+    for hmon, _hdc, _rect in win32api.EnumDisplayMonitors(None, None):
+        info = win32api.GetMonitorInfo(hmon)
+        device = info["Device"]                     # e.g. \\.\DISPLAY1
+        key, label, pnp = device, device, ""
+        try:
+            dd = win32api.EnumDisplayDevices(device, 0)
+            if dd.DeviceID:                         # e.g. MONITOR\BNQ78E5\{...}\0001
+                key = dd.DeviceID
+                parts = dd.DeviceID.split("\\")
+                pnp = parts[1] if len(parts) > 1 else ""
+            if dd.DeviceString:                     # e.g. BenQ GW2480 / Generic PnP Monitor
+                label = dd.DeviceString
+        except Exception:
+            pass
+        l, t, r, b = info["Monitor"]
+        mons.append({
+            "key": key, "device": device, "label": label, "pnp": pnp,
+            "width": r - l, "height": b - t, "x": l, "y": t,
+            "primary": bool(info["Flags"] & MONITORINFOF_PRIMARY),
+        })
+    return mons
+
+
+def monitor_name(pnp):
+    """Model name from the screen's EDID, e.g. "BenQ GW2480"; built-in laptop panels usually have none."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            rf"SYSTEM\CurrentControlSet\Enum\DISPLAY\{pnp}") as k:
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                try:
+                    with winreg.OpenKey(k, winreg.EnumKey(k, i) + r"\Device Parameters") as p:
+                        edid = winreg.QueryValueEx(p, "EDID")[0]
+                except OSError:
+                    continue
+                for o in (54, 72, 90, 108):          # the four 18-byte descriptor blocks
+                    if edid[o:o + 4] == b"\0\0\0\xfc":  # 0xFC = monitor name
+                        return edid[o + 5:o + 18].split(b"\n")[0].decode("ascii", "replace").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def screen_title(m):
+    if not m["pnp"]:
+        return m["label"]
+    return monitor_name(m["pnp"]) or "Laptop screen"
+
+
+def describe_monitor(m):
+    bits = [m["label"]]
+    if m["pnp"]:
+        bits.append(f"[{m['pnp']}]")
+    bits.append(f"{m['width']}x{m['height']} at ({m['x']},{m['y']})")
+    if m["primary"]:
+        bits.append("- main display")
+    return " ".join(bits)
+
+
+def _is_cloaked(hwnd):
+    """Hidden UWP shells / windows on other virtual desktops report as cloaked."""
+    try:
+        val = ctypes.c_int(0)
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(val), ctypes.sizeof(val))
+        return val.value != 0
+    except Exception:
+        return False
+
+
+class Win:
+    __slots__ = ("hwnd", "area", "minimised", "title")
+
+    def __init__(self, hwnd, area, minimised, title):
+        self.hwnd, self.area, self.minimised, self.title = hwnd, area, minimised, title
+
+
+def windows_by_pid():
+    """
+    Real top-level windows, including minimised ones: {pid: [Win]}
+    (Windows closed to the tray are hidden, so they're not listed - the
+    'remember last screen' fallback covers those.)
+    """
+    out = {}
+
+    def cb(hwnd, _):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            if win32gui.GetWindow(hwnd, win32con.GW_OWNER):
+                return True
+            if win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOOLWINDOW:
+                return True
+            title = win32gui.GetWindowText(hwnd)
+            if not title or _is_cloaked(hwnd):
+                return True
+            minimised = bool(win32gui.IsIconic(hwnd))
+            if minimised:
+                # size it by where it'll restore to
+                l, t, r, b = win32gui.GetWindowPlacement(hwnd)[4]
+            else:
+                l, t, r, b = win32gui.GetWindowRect(hwnd)
+            area = max(0, r - l) * max(0, b - t)
+            if area:
+                _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+                out.setdefault(pid, []).append(Win(hwnd, area, minimised, title))
+        except Exception:
+            pass
+        return True
+
+    win32gui.EnumWindows(cb, None)
+    return out
+
+
+def process_name(pid):
+    try:
+        return psutil.Process(pid).name()
+    except Exception:
+        return ""
+
+
+def pid_chain(pid):
+    """[(pid, name)] - the pid itself, then its parents (browsers play audio from a child process)."""
+    chain = [(pid, process_name(pid))]
+    try:
+        for p in psutil.Process(pid).parents()[:MAX_PARENT_HOPS]:
+            n = p.name()
+            if n.lower() in STOP_PARENTS:
+                break
+            chain.append((p.pid, n))
+    except Exception:
+        pass
+    return chain
+
+
+def pick_window(chain_pids, wins, fg_hwnd):
+    """Focused window if it's theirs, else biggest normal window, else biggest minimised one."""
+    for p in chain_pids:
+        lst = wins.get(p)
+        if not lst:
+            continue
+        for w in lst:
+            if w.hwnd == fg_hwnd:
+                return w.hwnd
+        normal = [w for w in lst if not w.minimised]
+        return max(normal or lst, key=lambda w: w.area).hwnd
+    return None
+
+
+# ---------------------------------------------------------------- browser extension listener
+
+class AudibleStore:
+    """What the browser extension tells us: which browser windows are playing sound right now."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.on_update = lambda: None
+        self.windows = {}      # (browser, windowId) -> {"activeTitle": ...}
+        self.first_seen = {}   # (browser, windowId) -> time it started playing
+        self.updated = {}      # browser -> last report time
+
+    def update(self, payload):
+        now = time.time()
+        browser = str(payload.get("browser") or "browser")
+        keys = set()
+        with self.lock:
+            for w in payload.get("windows", []):
+                k = (browser, w.get("windowId"))
+                keys.add(k)
+                self.first_seen.setdefault(k, now)
+                self.windows[k] = w
+            for k in [k for k in self.windows if k[0] == browser and k not in keys]:
+                del self.windows[k]
+                self.first_seen.pop(k, None)
+            self.updated[browser] = now
+        self.on_update()   # a tab started/stopped playing -> re-check right away
+
+    def audible(self):
+        """[(started_at, activeTitle)] for fresh reports."""
+        now = time.time()
+        with self.lock:
+            return [(self.first_seen[k], (w.get("activeTitle") or "").strip())
+                    for k, w in self.windows.items()
+                    if now - self.updated.get(k[0], 0) < EXTENSION_MAX_AGE]
+
+
+def start_extension_listener(store, port):
+    class Handler(BaseHTTPRequestHandler):
+        def _ok(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_OPTIONS(self):
+            self._ok()
+
+        def do_POST(self):
+            if self.path != "/audible":
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                n = min(int(self.headers.get("Content-Length", 0)), 200_000)
+                store.update(json.loads(self.rfile.read(n) or b"{}"))
+            except Exception:
+                pass
+            self._ok()
+
+        def log_message(self, *args):
+            pass
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)   # localhost only
+    except OSError as e:
+        log.warning("Browser-extension listener couldn't start on port %s: %s", port, e)
+        return None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log.info("Listening for the browser extension on 127.0.0.1:%s", port)
+    return server
+
+
+# ---------------------------------------------------------------- window event hooks
+
+_WinEventProc = ctypes.WINFUNCTYPE(
+    None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND,
+    wintypes.LONG, wintypes.LONG, wintypes.DWORD, wintypes.DWORD)
+
+
+def start_window_hooks(router):
+    """
+    Listen for windows being moved, dropped, restored or focused, and wake the
+    router instantly. While a window is being dragged, routing waits until it's
+    dropped, so no delay-based debounce is needed.
+    Returns True if the hooks are running.
+    """
+    ready = threading.Event()
+    result = {"ok": False}
+
+    def thread():
+        user32 = ctypes.windll.user32
+        user32.SetWinEventHook.restype = wintypes.HANDLE
+        user32.SetWinEventHook.argtypes = [
+            wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, _WinEventProc,
+            wintypes.DWORD, wintypes.DWORD, wintypes.DWORD]
+
+        def on_event(_hook, event, hwnd, id_object, id_child, _thread, _time):
+            if event == EVENT_SYSTEM_MOVESIZESTART:
+                router.dragging = True
+                router.drag_started = time.monotonic()
+                return
+            if event == EVENT_SYSTEM_MOVESIZEEND:
+                router.dragging = False
+                router.wake.set()
+                return
+            if event == EVENT_OBJECT_LOCATIONCHANGE and (id_object != OBJID_WINDOW or id_child != 0):
+                return  # caret / cursor / child-control movement - ignore
+            router.wake.set()
+
+        proc = _WinEventProc(on_event)
+        router._hook_proc = proc  # keep a reference so it isn't garbage-collected
+        hooks = []
+        for lo, hi in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                       (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+                       (EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND),
+                       (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE)]:
+            h = user32.SetWinEventHook(lo, hi, None, proc, 0, 0,
+                                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)
+            if h:
+                hooks.append(h)
+        result["ok"] = bool(hooks)
+        ready.set()
+        if not hooks:
+            return
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+
+    threading.Thread(target=thread, daemon=True).start()
+    ready.wait(3)
+    return result["ok"]
+
+
+# ---------------------------------------------------------------- restarting stubborn apps
+
+def restart_app(pid):
+    """Close an app (whole process tree) and start it again with the same command line."""
+    p = psutil.Process(pid)
+    name = p.name().lower()
+    root = p
+    while True:
+        par = root.parent()
+        if par and par.name().lower() == name:
+            root = par
+        else:
+            break
+    cmd, cwd = root.cmdline(), root.cwd()
+    procs = [root] + root.children(recursive=True)
+    for q in procs:
+        try:
+            q.terminate()
+        except Exception:
+            pass
+    _gone, alive = psutil.wait_procs(procs, timeout=5)
+    for q in alive:
+        try:
+            q.kill()
+        except Exception:
+            pass
+    time.sleep(1)
+    subprocess.Popen(cmd, cwd=cwd, close_fds=True,
+                     creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+
+
+# ---------------------------------------------------------------- the router
+
+class Router:
+    def __init__(self, store=None):
+        self.store = store
+        self.paused = False
+        self.reset_requested = False
+        self.stop_event = threading.Event()
+        self.wake = threading.Event()   # set by window events / the extension for an instant re-check
+        self.dragging = False
+        self.drag_started = 0.0
+        self.debounce = True            # only needed if window hooks aren't available
+        self.cfg = load_config()
+        self.state = load_state()
+        self.state.setdefault("last_screen", {})
+        self.state.setdefault("screens", {})   # monitor key -> {"output"/"input": device id} picked in the tray
+        self.pending = {}       # pid -> device id seen once (debounce while dragging)
+        self.routed = {}        # pid -> (device id, time we switched it)
+        self.routed_in = {}     # pid -> mic id we last set for it
+        self.warned = set()     # pids we've already flagged as stuck
+        self.device_to_key = {} # \\.\DISPLAYn -> monitor key
+        self.chains = {}        # pid -> pid_chain(pid); walking parents is ~100 ms, so do it once per process
+        self.policy = None      # PolicyConfig, created on the router thread in run()
+        self.mon_refresh = 0.0
+        self.dev_refresh = 0.0
+        self.screens = []       # [(key, title)] paired screens that are connected, left to right
+        self.outputs = []       # list_devices(E_RENDER) without call-mode outputs
+        self.inputs = []        # list_devices(E_CAPTURE)
+        self.default_mic = None
+        self.targets = {}       # monitor key -> (output device, mic device) in use right now
+        self.healed = {}        # monitor key -> id of the same-named device used since its paired id vanished
+        self.notify = lambda msg: log.info("NOTICE: %s", msg)
+        self.on_change = lambda: None   # set by the tray to rebuild its menu
+
+    def reload_config(self):
+        self.cfg = load_config()
+        self.pending.clear()
+        self.routed.clear()
+        self.routed_in.clear()
+        self.warned.clear()
+        self.mon_refresh = self.dev_refresh = 0.0
+        log.info("Config reloaded")
+
+    # -- per-screen output / mic
+
+    def choose(self, key, kind, device_id):
+        """Tray pick for a screen; kind is "output" or "input". None = back to the default."""
+        paired = self.paired_output(key) if kind == "output" else None
+        if paired and device_id == paired["id"]:
+            device_id = None
+        with _state_lock:
+            screen = self.state["screens"].setdefault(key, {})
+            if device_id:
+                screen[kind] = device_id
+            else:
+                screen.pop(kind, None)
+            save_state(self.state)
+        self.wake.set()
+
+    def set_paused(self, paused):
+        """Pausing puts every app back on Default (otherwise they'd stay on whatever we last set)."""
+        self.paused = paused
+        self.reset_requested = paused
+        log.info("Paused" if paused else "Resumed")
+        self.wake.set()
+
+    def _reset_all_apps(self):
+        self.reset_requested = False
+        try:
+            self.policy.reset_all_apps()
+        except OSError as e:
+            log.warning("Couldn't reset apps: %s", e)
+            self.notify("Couldn't put apps back on Default - use Volume mixer -> Reset instead.")
+            return
+        # forget what we set, so resuming re-routes everything instead of waiting on stale entries
+        self.pending.clear()
+        self.routed.clear()
+        self.routed_in.clear()
+        self.warned.clear()
+        log.info("All apps back on Default")
+
+    def choice(self, key, kind):
+        return self.state["screens"].get(key, {}).get(kind)
+
+    def auto_mic(self, out):
+        """A Bluetooth headset's own mic when it's the screen's output, otherwise the usual non-Bluetooth mic."""
+        if out and out["bluetooth"] and out["base"]:
+            for d in self.inputs:
+                if d["bluetooth"] and d["base"] == out["base"]:
+                    return d
+        normal = [d for d in self.inputs if not d["bluetooth"]]
+        return next((d for d in normal if d["id"] == self.default_mic), normal[0] if normal else None)
+
+    def paired_output(self, key):
+        """
+        The screen's paired speaker. Audio driver updates can recreate a device under a new id
+        (and renumber it, "2 - BenQ" -> "3 - BenQ"), so if the id is gone, fall back to the one
+        connected output with the same name.
+        """
+        pair = self.cfg["monitors"][key]
+        for d in self.outputs:
+            if d["id"] == pair["id"]:
+                return d
+        same = [d for d in self.outputs if _plain_name(d["name"]) == _plain_name(pair.get("name", ""))]
+        if len(same) != 1:
+            return None   # not connected (e.g. the monitor is asleep), or ambiguous
+        if self.healed.get(key) != same[0]["id"]:
+            self.healed[key] = same[0]["id"]
+            log.info("Paired speaker %s was replaced by Windows - using %s. Run --setup to save it.",
+                     pair.get("name"), same[0]["name"])
+        return same[0]
+
+    def _targets_for(self, key):
+        outs = {d["id"]: d for d in self.outputs}
+        ins = {d["id"]: d for d in self.inputs}
+        # A picked device that's disconnected falls back to the paired one, and comes back on reconnect.
+        out = outs.get(self.choice(key, "output")) or self.paired_output(key)
+        mic = ins.get(self.choice(key, "input")) or self.auto_mic(out)
+        return out, mic
+
+    def _update_targets(self):
+        targets = {key: self._targets_for(key) for key in self.cfg["monitors"]}
+        if targets == self.targets:
+            return
+        titles = dict(self.screens)
+        for key, (out, mic) in targets.items():
+            if self.targets.get(key) != (out, mic) and key in titles:
+                log.info("%s: output %s, mic %s", titles[key],
+                         out["name"] if out else "none", mic["name"] if mic else "none")
+        self.targets = targets
+        self.on_change()
+
+    # -- helpers
+
+    def _refresh_monitors(self):
+        now = time.monotonic()
+        if now - self.mon_refresh > 5:
+            mons = list_monitors()
+            self.device_to_key = {m["device"]: m["key"] for m in mons}
+            screens = [(m["key"], screen_title(m)) for m in sorted(mons, key=lambda m: m["x"])
+                       if m["key"] in self.cfg["monitors"]]
+            if screens != self.screens:
+                self.screens = screens
+                self.on_change()
+            self.mon_refresh = now
+
+    def _refresh_devices(self):
+        now = time.monotonic()
+        if now - self.dev_refresh > DEVICE_REFRESH_SECONDS:
+            # Call-mode ("Hands-Free") outputs are left out: they'd always sound like a phone call.
+            self.outputs = [d for d in list_devices(E_RENDER) if not d["hands_free"]]
+            self.inputs = list_devices(E_CAPTURE)
+            self.default_mic = default_device_id(E_CAPTURE)
+            self.dev_refresh = now
+
+    def _key_for_window(self, hwnd):
+        # For a minimised window this uses where it'll restore to.
+        hmon = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
+        return self.device_to_key.get(win32api.GetMonitorInfo(hmon)["Device"])
+
+    def _remember(self, app, key):
+        if app and key and self.state["last_screen"].get(app) != key:
+            with _state_lock:
+                self.state["last_screen"][app] = key
+                save_state(self.state)
+
+    def _browser_window(self, chain_pids, wins):
+        """The browser window that's actually playing, per the extension (newest wins)."""
+        if not self.store:
+            return None
+        audible = [a for a in self.store.audible() if a[1]]
+        if not audible:
+            return None
+        cands = [w for p in chain_pids for w in wins.get(p, [])]
+        best = None
+        for started, title in audible:
+            for w in cands:
+                if w.title.startswith(title):
+                    if best is None or started > best[0]:
+                        best = (started, w.hwnd)
+                    break
+        return best[1] if best else None
+
+    def _route(self, pid, name, target, flow=E_RENDER):
+        start = time.perf_counter()
+        arrow = "->" if flow == E_RENDER else "mic ->"
+        try:
+            self.policy.set_app_device(pid, target["id"], flow)
+        except OSError as e:
+            log.warning("Couldn't route %s (pid %s) %s %s: %s", name or "?", pid, arrow, target["name"], e)
+            return
+        log.info("%s (pid %s) %s %s (%.0f ms)", name or "?", pid, arrow, target["name"],
+                 (time.perf_counter() - start) * 1000)
+
+    def _handle_stuck(self, pid, name, app, target):
+        speaker = target.get("name", "the paired speakers")
+        restartable = {x.lower() for x in self.cfg.get("restart_to_switch", [])}
+        if app.lower() in restartable and app.lower() not in BROWSER_EXES:
+            log.info("%s ignored the switch - restarting it", app)
+            self.notify(f"Restarting {app} so it plays on {speaker}")
+
+            def do_restart():
+                try:
+                    restart_app(pid)
+                except Exception:
+                    log.exception("Restart of %s failed", app)
+                    self.notify(f"Couldn't restart {app} - restart it yourself")
+            threading.Thread(target=do_restart, daemon=True).start()
+        else:
+            log.info("%s ignored the switch to %s", app, speaker)
+            self.notify(f"{app} didn't switch to {speaker}. Restart it, or add it to "
+                        f"\"restart_to_switch\" in the config to do this automatically.")
+
+    # -- main loop
+
+    def tick(self):
+        if self.dragging and time.monotonic() - self.drag_started < MAX_DRAG_SECONDS:
+            return  # wait until the window is dropped
+        self._refresh_monitors()
+        self._refresh_devices()
+        self._update_targets()
+        sessions = list_sessions(E_RENDER)
+        # Apps that play or record get their mic set too, so the right one is ready before a call starts.
+        pids = set(sessions) | set(list_sessions(E_CAPTURE))
+        pids.discard(os.getpid())
+        if not pids:
+            return
+        wins = windows_by_pid()
+        fg = win32gui.GetForegroundWindow()
+        now = time.monotonic()
+
+        for pid in pids:
+            found = self._screen_for(pid, wins, fg)
+            if not found:
+                continue
+            name, app, key = found
+            out, mic = self.targets.get(key, (None, None))
+            if mic and self.routed_in.get(pid) != mic["id"]:
+                self._route(pid, name, mic, E_CAPTURE)
+                self.routed_in[pid] = mic["id"]
+            if out and pid in sessions:
+                self._route_output(pid, name, app, out, sessions[pid], now)
+
+        for pid in [p for p in self.pending if p not in sessions]:
+            del self.pending[pid]
+        for pid in [p for p in self.routed if p not in sessions]:
+            del self.routed[pid]
+        for pid in [p for p in self.routed_in if p not in pids]:
+            del self.routed_in[pid]
+        for pid in [p for p in self.chains if p not in pids]:
+            del self.chains[pid]   # also guards against a reused pid getting a stale chain
+        self.warned &= set(sessions)
+
+    def _screen_for(self, pid, wins, fg):
+        """(process name, app name, monitor key) for an audio app, or None to leave it alone."""
+        chain = self.chains.get(pid)
+        if chain is None:
+            chain = self.chains[pid] = pid_chain(pid)
+        name = chain[0][1]
+        app = chain[-1][1] or name          # top-level app, e.g. chrome.exe / Spotify.exe
+        ignore = {x.lower() for x in self.cfg.get("ignore", [])}
+        if name.lower() in ignore or app.lower() in ignore:
+            return None
+        chain_pids = [p for p, _ in chain]
+        is_browser = any(n.lower() in BROWSER_EXES for _, n in chain)
+
+        hwnd = self._browser_window(chain_pids, wins) if is_browser else None
+        if not hwnd:
+            hwnd = pick_window(chain_pids, wins, fg)
+
+        remember = self.cfg.get("remember_last_screen", True)
+        key = self._key_for_window(hwnd) if hwnd else None
+        if key and remember:
+            self._remember(app, key)
+        elif not key and remember:
+            key = self.state["last_screen"].get(app)   # closed to tray etc.
+        if key not in self.cfg["monitors"]:
+            return None  # unpaired screen / never seen
+        return name, app, key
+
+    def _route_output(self, pid, name, app, target, info, now):
+        tid = target["id"]
+        current = info["active"] or info["endpoints"]
+        if tid in current:
+            self.pending.pop(pid, None)
+            self.routed.pop(pid, None)
+            self.warned.discard(pid)
+            return
+
+        r = self.routed.get(pid)
+        if r and r[0] == tid:
+            # already switched it - is it still playing on the old speakers?
+            if info["active"] and now - r[1] > STUCK_SECONDS and pid not in self.warned:
+                self.warned.add(pid)
+                self._handle_stuck(pid, name, app, target)
+            return
+
+        if self.debounce and self.pending.get(pid) != tid:
+            self.pending[pid] = tid  # no window hooks: wait one more tick so a half-dragged window doesn't flip-flop
+            return
+
+        self.pending.pop(pid, None)
+        self._route(pid, name, target)
+        self.routed[pid] = (tid, now)
+        self.warned.discard(pid)
+
+    def run(self):
+        comtypes.CoInitialize()
+        try:
+            self.policy = PolicyConfig()
+        except OSError as e:
+            log.error("Can't switch app audio on this Windows version: %s", e)
+            comtypes.CoUninitialize()
+            return
+        log.info("Started")
+        try:
+            while not self.stop_event.is_set():
+                if self.reset_requested:
+                    self._reset_all_apps()
+                if not self.paused:
+                    try:
+                        self.tick()
+                    except Exception:
+                        log.exception("Tick failed")
+                # sleep until the next poll, or wake instantly on a window/extension event
+                if self.wake.wait(float(self.cfg.get("poll_seconds", 1.0))):
+                    time.sleep(COALESCE_SECONDS)
+                self.wake.clear()
+            self._reset_all_apps()   # quitting: don't leave apps pinned to our last choices
+        finally:
+            comtypes.CoUninitialize()
+            log.info("Stopped")
+
+
+# ---------------------------------------------------------------- setup / list
+
+def print_detected():
+    comtypes.CoInitialize()
+    mons = list_monitors()
+    devs = [d for d in list_devices(E_RENDER) if not d["hands_free"]]
+    print("\nScreens:")
+    for i, m in enumerate(mons, 1):
+        print(f"  {i}. {describe_monitor(m)}")
+    print("\nSpeakers / outputs:")
+    for i, d in enumerate(devs, 1):
+        print(f"  {i}. {d['name']}")
+    print("\nMics (pick these per screen from the tray menu):")
+    for d in list_devices(E_CAPTURE):
+        print(f"  - {d['name']}")
+    print()
+    return mons, devs
+
+
+def run_setup():
+    mons, devs = print_detected()
+    if not devs:
+        print("No active audio outputs found. Is the monitor connected over HDMI?")
+        return
+    print("Tip: a code like [BNQ....] means BenQ; the other screen is the laptop's built-in panel.\n")
+
+    cfg = load_config()
+    cfg["monitors"] = {}
+    for m in mons:
+        while True:
+            ans = input(f"Speaker for '{describe_monitor(m)}' "
+                        f"(1-{len(devs)}, Enter to skip): ").strip()
+            if not ans:
+                break
+            if ans.isdigit() and 1 <= int(ans) <= len(devs):
+                d = devs[int(ans) - 1]
+                cfg["monitors"][m["key"]] = {
+                    "label": describe_monitor(m),
+                    "id": d["id"], "name": d["name"],
+                }
+                break
+            print("  Not a valid number, try again.")
+    save_config(cfg)
+    print(f"\nSaved to {CONFIG_PATH}")
+    print("Now test it with:  python audio_follow.py --console")
+
+
+# ---------------------------------------------------------------- tray
+
+def _make_icon():
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2, 2, 62, 62), radius=12, fill=(27, 42, 74, 255))
+    d.polygon([(14, 26), (24, 26), (36, 16), (36, 48), (24, 38), (14, 38)], fill=(240, 180, 41, 255))
+    d.arc((30, 20, 50, 44), start=-50, end=50, fill=(255, 255, 255, 255), width=3)
+    d.arc((34, 14, 58, 50), start=-50, end=50, fill=(255, 255, 255, 255), width=3)
+    return img
+
+
+def run_tray(router, worker):
+    import pystray
+
+    def toggle_pause(icon, item):
+        router.set_paused(not router.paused)
+
+    def quit_app(icon, item):
+        router.stop_event.set()
+        router.wake.set()
+        icon.stop()
+
+    def pick(key, kind, device_id):
+        return lambda icon, item: router.choose(key, kind, device_id)
+
+    def device_items(key, kind):
+        """Radio list of devices for one screen; built fresh each time the menu is rebuilt."""
+        out, mic = router.targets.get(key, (None, None))
+        if kind == "output":
+            return [pystray.MenuItem(d["name"], pick(key, kind, d["id"]), radio=True,
+                                     checked=lambda item, i=d["id"]: bool(out) and out["id"] == i)
+                    for d in router.outputs]
+        chosen = router.choice(key, "input")
+        chosen = chosen if any(d["id"] == chosen for d in router.inputs) else None
+        auto = router.auto_mic(out)
+        items = [pystray.MenuItem(f"Automatic ({auto['name'] if auto else 'none'})",
+                                  pick(key, kind, None), radio=True,
+                                  checked=lambda item: chosen is None)]
+        items += [pystray.MenuItem(d["name"], pick(key, kind, d["id"]), radio=True,
+                                   checked=lambda item, i=d["id"]: chosen == i)
+                  for d in router.inputs]
+        return items
+
+    def screen_items():
+        return [pystray.MenuItem(title, pystray.Menu(
+                    pystray.MenuItem("Output", pystray.Menu(lambda key=key: device_items(key, "output"))),
+                    pystray.MenuItem("Input", pystray.Menu(lambda key=key: device_items(key, "input")))))
+                for key, title in router.screens]
+
+    menu = pystray.Menu(lambda: screen_items() + [
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Paused", toggle_pause, checked=lambda item: router.paused),
+        pystray.MenuItem("Reload config", lambda icon, item: router.reload_config()),
+        pystray.MenuItem("Open config file", lambda icon, item: os.startfile(CONFIG_PATH)),
+        pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH)),
+        pystray.MenuItem("Quit", quit_app),
+    ])
+    icon = pystray.Icon("audio_follow", _make_icon(), APP_NAME, menu)
+    def refresh_menu():
+        # Called from the router thread when devices or screens change. If the menu happens
+        # to be open, Windows just closes it.
+        try:
+            icon.update_menu()
+        except Exception:
+            log.exception("Couldn't refresh the tray menu")
+    router.on_change = refresh_menu
+
+    def notify(msg):
+        log.info("NOTICE: %s", msg)
+        try:
+            icon.notify(msg, APP_NAME)
+        except Exception:
+            pass
+    router.notify = notify
+
+    icon.run()
+    worker.join(timeout=3)
+
+
+# ---------------------------------------------------------------- main
+
+def error_box(msg):
+    try:
+        win32api.MessageBox(0, msg, APP_NAME, win32con.MB_ICONERROR)
+    except Exception:
+        pass
+    print(msg, file=sys.stderr)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Make app audio follow the screen it's on.")
+    ap.add_argument("--setup", action="store_true", help="pair each screen with a speaker")
+    ap.add_argument("--console", action="store_true", help="run in the terminal with live logs")
+    ap.add_argument("--list", action="store_true", help="print detected screens and speakers")
+    args = ap.parse_args()
+
+    if args.list:
+        print_detected()
+        return
+    if args.setup:
+        run_setup()
+        return
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    handlers = [logging.handlers.RotatingFileHandler(
+        LOG_PATH, maxBytes=1_000_000, backupCount=1, encoding="utf-8")]
+    if args.console:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="%(asctime)s  %(levelname)s  %(message)s", datefmt="%H:%M:%S")
+
+    # one copy at a time
+    _mutex = win32event.CreateMutex(None, False, "AudioFollow_SingleInstance")
+    if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+        error_box("Audio Follow is already running (check the tray).")
+        return
+
+    cfg = load_config()
+    if not os.path.exists(CONFIG_PATH) or not cfg.get("monitors"):
+        error_box("No screens paired yet.\n\nRun this once in a terminal:\n"
+                  "python audio_follow.py --setup")
+        return
+
+    try:
+        PolicyConfig()   # fail now with a message box rather than silently in the background
+    except OSError as e:
+        error_box(f"This version of Windows doesn't support per-app audio switching.\n\n{e}")
+        return
+
+    store = None
+    port = int(cfg.get("extension_port") or 0)
+    if port:
+        store = AudibleStore()
+        start_extension_listener(store, port)
+
+    router = Router(store)
+    if store:
+        store.on_update = router.wake.set
+    if start_window_hooks(router):
+        router.debounce = False
+        log.info("Window hooks on - switching as soon as a window is dropped")
+    else:
+        log.warning("Window hooks unavailable - falling back to polling")
+    worker = threading.Thread(target=router.run, daemon=True)
+    worker.start()
+
+    use_tray = not args.console
+    if use_tray:
+        try:
+            import pystray  # noqa: F401
+        except ImportError:
+            use_tray = False
+            log.warning("pystray not installed - running without a tray icon")
+
+    if use_tray:
+        run_tray(router, worker)
+    else:
+        print("Audio Follow running. Drag windows between screens. Ctrl+C to stop.")
+        try:
+            while worker.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            router.stop_event.set()
+            router.wake.set()
+            worker.join(timeout=3)
+
+
+if __name__ == "__main__":
+    main()

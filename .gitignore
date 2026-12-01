@@ -1,0 +1,6 @@
+__pycache__/
+# machine-specific: screen/speaker pairings made by --setup
+audio_follow_config.json
+# written at runtime (normally in %LOCALAPPDATA%\AudioFollow)
+*.log
+audio_follow_state.json

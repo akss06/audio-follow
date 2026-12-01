@@ -1,0 +1,6 @@
+pycaw
+comtypes
+psutil
+pywin32
+pystray
+Pillow
