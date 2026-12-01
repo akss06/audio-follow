@@ -327,7 +327,9 @@ def endpoint_volume(device_id):
     """A device's own volume control (what the Windows slider moves for the default one), or None."""
     try:
         unk = _enumerator().GetDevice(device_id).Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        return ctypes.cast(unk, ctypes.POINTER(IAudioEndpointVolume))
+        # QueryInterface, not ctypes.cast: a cast pointer releases the object twice when it's
+        # dropped, so Windows frees it while it's still in use, and Audio Follow crashes.
+        return unk.QueryInterface(IAudioEndpointVolume)
     except Exception:
         return None
 
