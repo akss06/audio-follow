@@ -5,8 +5,9 @@ Drag Spotify to your monitor and it plays from the monitor's speakers; drag it b
 laptop and it switches to the laptop speakers, within a few milliseconds of dropping it.
 Each screen's speaker and mic can be picked from the tray, including Bluetooth headphones.
 
-**Needs:** Windows 10 (21H2 or newer) or Windows 11, Python 3.10+, and screens with their own
-speakers (e.g. a monitor's built-in speakers over HDMI/DisplayPort) or headphones to pick.
+**Needs:** Windows 10 (21H2 or newer) or Windows 11, and screens with their own speakers
+(e.g. a monitor's built-in speakers over HDMI/DisplayPort) or headphones to pick. Python 3.10+
+only if you run it from source.
 
 **Know before you install:**
 - It uses an undocumented Windows API (the same one EarTrumpet and Volume mixer's per-app
@@ -15,7 +16,21 @@ speakers (e.g. a monitor's built-in speakers over HDMI/DisplayPort) or headphone
   [Browsers](#how-each-case-is-handled).
 - Calling apps and games only follow if their own device setting is on Default (see below).
 
-## Setup (one time)
+## Quick start: the exe (no Python needed)
+
+1. Download `AudioFollow-windows.zip` and unzip it into a folder **outside Documents and
+   Desktop**, e.g. `C:\Tools\AudioFollow` (Windows' ransomware protection blocks unknown apps
+   from writing in those folders).
+2. Run `AudioFollow.exe`. Windows may say "Windows protected your PC" because the exe isn't
+   signed: click **More info → Run anyway**.
+3. The first run opens a setup window: pick the speakers each screen plays through, and say
+   yes to starting with Windows. Audio Follow then runs in the tray.
+4. For browser audio, load the `browser_extension` folder (step 6 below).
+
+Later: `AudioFollow.exe --setup` re-pairs screens, `AudioFollow.exe --install` recreates the
+shortcuts after moving the folder.
+
+## Setup from source (one time)
 
 1. **Python 3.10+.** If `python --version` doesn't work in a terminal, install it from
    python.org and tick **"Add python.exe to PATH"** during install.
@@ -33,6 +48,7 @@ speakers (e.g. a monitor's built-in speakers over HDMI/DisplayPort) or headphone
    ```
    For each screen, pick the speakers it plays through: a monitor's own speakers are usually
    listed under the monitor's name, a laptop's as `Speakers (...)`. Press Enter to skip a screen.
+   (Skipping this is fine too: the first start opens the same setup.)
 5. **Start with Windows, plus a desktop shortcut:**
    ```
    python audio_follow.py --install
@@ -197,6 +213,11 @@ Right-click the tray icon → **More** → **Reload config** after editing.
 devices and apps, so they don't switch any real audio or touch your config:
 ```
 python -m unittest discover -s tests -v
+```
+Build the exe and its zip (output in `dist/`):
+```
+pip install pyinstaller==6.22.3
+python build_exe.py
 ```
 
 ## Licence

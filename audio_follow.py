@@ -65,7 +65,8 @@ except ImportError:  # older/newer pycaw layouts
 
 # ---------------------------------------------------------------- paths & constants
 
-if getattr(sys, "frozen", False):
+FROZEN = getattr(sys, "frozen", False)   # running as the packaged AudioFollow.exe
+if FROZEN:
     BASE_DIR = os.path.dirname(sys.executable)
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1214,27 +1215,58 @@ def print_detected():
     return mons, devs
 
 
+def launch_command():
+    """How to start Audio Follow in the tray: the exe itself, or pythonw + this script."""
+    if FROZEN:
+        return [sys.executable]
+    return [os.path.join(os.path.dirname(sys.executable), "pythonw.exe"), os.path.abspath(__file__)]
+
+
 def install_shortcuts():
-    """Point the Startup and desktop shortcuts at this script and this Python (after a move or upgrade)."""
+    """Point the Startup and desktop shortcuts at this copy of Audio Follow (after a move or upgrade)."""
     import win32com.client
-    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    if not os.path.isfile(pythonw):
-        print(f"pythonw.exe not found next to {sys.executable}")
+    cmd = launch_command()
+    if not os.path.isfile(cmd[0]):
+        print(f"{cmd[0]} not found")
         return
     shell = win32com.client.Dispatch("WScript.Shell")
     for folder in ("Startup", "Desktop"):
         path = os.path.join(shell.SpecialFolders(folder), f"{APP_NAME}.lnk")
         try:
             lnk = shell.CreateShortcut(path)
-            lnk.TargetPath = pythonw
-            lnk.Arguments = f'"{os.path.abspath(__file__)}"'
+            lnk.TargetPath = cmd[0]
+            lnk.Arguments = subprocess.list2cmdline(cmd[1:])
             lnk.WorkingDirectory = BASE_DIR
             lnk.Description = "Audio Follow tray app"
             lnk.Save()
             print(f"Saved {path}")
         except Exception as e:   # e.g. Controlled Folder Access protecting the Desktop
             print(f"Couldn't save {path}: {e}")
-    print(f"Both run: {pythonw} \"{os.path.abspath(__file__)}\"")
+    print(f"Both run: {subprocess.list2cmdline(cmd)}")
+
+
+def open_console():
+    """
+    The exe (and pythonw) have no console, but --setup, --list and --install need one to talk to
+    you: open a console window. Returns True if one was opened (close it with close_console).
+    """
+    k32 = ctypes.windll.kernel32
+    if k32.GetConsoleWindow():
+        return False   # started from a terminal: use it
+    k32.AllocConsole()
+    k32.SetConsoleTitleW(APP_NAME)
+    sys.stdout = sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+    sys.stdin = open("CONIN$", "r", encoding="utf-8")
+    return True
+
+
+def close_console(opened, wait=True):
+    if not opened:
+        return
+    if wait:
+        input("\nPress Enter to close this window...")
+    sys.stdout = sys.stderr = sys.stdin = None   # print() is a no-op without a console
+    ctypes.windll.kernel32.FreeConsole()
 
 
 def run_setup():
@@ -1261,9 +1293,13 @@ def run_setup():
                 }
                 break
             print("  Not a valid number, try again.")
-    save_config(cfg)
+    try:
+        save_config(cfg)
+    except OSError as e:
+        print(f"\nCouldn't save {CONFIG_PATH}: {e}\nIf this folder is inside Documents or Desktop, "
+              "Windows' ransomware protection may be blocking it: move Audio Follow elsewhere (see README).")
+        return
     print(f"\nSaved to {CONFIG_PATH}")
-    print("Now test it with:  python audio_follow.py --console")
 
 
 # ---------------------------------------------------------------- tray
@@ -1393,15 +1429,18 @@ def main():
                     help="(re)create the Startup and desktop shortcuts for this folder and Python")
     args = ap.parse_args()
 
-    if args.install:
-        install_shortcuts()
-        return
-    if args.list:
-        print_detected()
-        return
-    if args.setup:
-        run_setup()
-        return
+    for flag, action in ((args.install, install_shortcuts), (args.list, print_detected), (args.setup, run_setup)):
+        if flag:
+            opened = open_console()
+            try:
+                action()
+                if args.setup:
+                    print("If Audio Follow is running, restart it (tray -> More -> Restart) to use the new pairing.")
+            finally:
+                close_console(opened)
+            return
+    if args.console:
+        open_console()   # the exe has none of its own; closing this window quits Audio Follow
 
     os.makedirs(DATA_DIR, exist_ok=True)
     handlers = [logging.handlers.RotatingFileHandler(
@@ -1418,10 +1457,21 @@ def main():
         return
 
     cfg = load_config()
-    if not os.path.exists(CONFIG_PATH) or not cfg.get("monitors"):
-        error_box("No screens paired yet.\n\nRun this once in a terminal:\n"
-                  "python audio_follow.py --setup")
-        return
+    if not cfg.get("monitors"):   # first run: pair screens right away instead of erroring
+        opened = open_console()
+        try:
+            print(f"Welcome to {APP_NAME}! First, pair each screen with the speakers it plays through.")
+            run_setup()
+            if load_config().get("monitors"):
+                if input("\nStart Audio Follow with Windows (and add a desktop shortcut)? [Y/n] ").strip().lower() != "n":
+                    install_shortcuts()
+                print(f"\n{APP_NAME} is starting in the tray (check the ^ overflow by the clock).")
+        finally:
+            close_console(opened)
+        cfg = load_config()
+        if not cfg.get("monitors"):
+            error_box("No screens were paired, so there's nothing to do yet. Run Audio Follow again to pair them.")
+            return
 
     try:
         PolicyConfig()   # fail now with a message box rather than silently in the background
@@ -1463,7 +1513,7 @@ def main():
                 server.shutdown()
                 server.server_close()
             _mutex.Close()
-            subprocess.Popen([sys.executable, os.path.abspath(__file__), *sys.argv[1:]], cwd=BASE_DIR,
+            subprocess.Popen([*launch_command(), *sys.argv[1:]], cwd=BASE_DIR,
                              close_fds=True, creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             log.info("Restarting")
     else:

@@ -1,4 +1,7 @@
 __pycache__/
+# exe build output (python build_exe.py)
+build/
+dist/
 # machine-specific: screen/speaker pairings made by --setup
 audio_follow_config.json
 # written at runtime (normally in %LOCALAPPDATA%\AudioFollow)
