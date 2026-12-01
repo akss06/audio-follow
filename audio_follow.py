@@ -647,6 +647,7 @@ class Router:
         self.store = store
         self.paused = False
         self.reset_requested = False
+        self.restarting = False
         self.stop_event = threading.Event()
         self.wake = threading.Event()   # set by window events / the extension for an instant re-check
         self.dragging = False
@@ -1029,7 +1030,8 @@ class Router:
                 if self.wake.wait(float(self.cfg.get("poll_seconds", 1.0))):
                     time.sleep(COALESCE_SECONDS)
                 self.wake.clear()
-            self._reset_all_apps()   # quitting: don't leave apps pinned to our last choices
+            if not self.restarting:   # quitting: don't leave apps pinned to our last choices
+                self._reset_all_apps()  # (a restart re-routes them in a moment, so skip the blip)
         finally:
             comtypes.CoUninitialize()
             log.info("Stopped")
@@ -1129,6 +1131,10 @@ def run_tray(router, worker):
         router.wake.set()
         icon.stop()
 
+    def restart(icon, item):
+        router.restarting = True   # main() relaunches once the tray has closed
+        quit_app(icon, item)
+
     def pick(key, kind, device_id):
         return lambda icon, item: router.choose(key, kind, device_id)
 
@@ -1163,6 +1169,7 @@ def run_tray(router, worker):
         pystray.MenuItem("Open config file", lambda icon, item: os.startfile(CONFIG_PATH)),
         pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH)),
         pystray.MenuItem("Quit", quit_app),
+        pystray.MenuItem("Restart", restart),
     ])
     icon = pystray.Icon("audio_follow", _make_icon(), APP_NAME, menu)
     def refresh_menu():
@@ -1241,11 +1248,11 @@ def main():
         error_box(f"This version of Windows doesn't support per-app audio switching.\n\n{e}")
         return
 
-    store = None
+    store = server = None
     port = int(cfg.get("extension_port") or 0)
     if port:
         store = AudibleStore()
-        start_extension_listener(store, port)
+        server = start_extension_listener(store, port)
 
     router = Router(store)
     if store:
@@ -1268,6 +1275,16 @@ def main():
 
     if use_tray:
         run_tray(router, worker)
+        if router.restarting:
+            # Free the single-instance lock and the extension port first, or the new copy
+            # would see "already running" / fail to listen.
+            if server:
+                server.shutdown()
+                server.server_close()
+            _mutex.Close()
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), *sys.argv[1:]], cwd=BASE_DIR,
+                             close_fds=True, creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            log.info("Restarting")
     else:
         print("Audio Follow running. Drag windows between screens. Ctrl+C to stop.")
         try:

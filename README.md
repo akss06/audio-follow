@@ -39,7 +39,8 @@ Try the same with a YouTube tab in a browser window.
 pythonw audio_follow.py
 ```
 A speaker icon appears in the tray (check the `^` overflow). Right-click it to pick each
-screen's speaker and mic, pause, reload the config, open the log, or quit.
+screen's speaker and mic, pause, reload the config, open the log, quit, or restart.
+**Restart** starts a fresh copy (loading any code changes) without moving apps to Default first.
 
 **Pausing or quitting** puts every app's speaker and mic back on Windows' default (the same as
 Volume mixer → Reset), so nothing stays stuck on Audio Follow's last choice. This also clears
