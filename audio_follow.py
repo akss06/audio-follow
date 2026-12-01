@@ -58,12 +58,11 @@ from comtypes import CLSCTX_ALL, GUID
 
 try:
     from pycaw.pycaw import (AudioUtilities, IAudioSessionControl2,
-                             IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume)
+                             IAudioSessionManager2, IMMDeviceEnumerator)
 except ImportError:  # older/newer pycaw layouts
     from pycaw.utils import AudioUtilities
     from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
     from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
-    from pycaw.api.audioclient import ISimpleAudioVolume
 from pycaw.api.policyconfig import IPolicyConfig
 from pycaw.constants import CLSID_CPolicyConfigClient
 
@@ -84,7 +83,7 @@ LEGACY_CONFIG_PATH = os.path.join(BASE_DIR, "audio_follow_config.json")   # wher
 STATE_PATH = os.path.join(DATA_DIR, "audio_follow_state.json")
 LOG_PATH = os.path.join(DATA_DIR, "audio_follow.log")
 APP_NAME = "Audio Follow"
-__version__ = "1.2.0"   # bump for every GitHub release; release tags are "v" + this
+__version__ = "1.2.1"   # bump for every GitHub release; release tags are "v" + this
 
 # Update notice: the newest GitHub release, checked about once a day. Only this repo's own
 # release pages are ever opened, whatever the reply says.
@@ -133,10 +132,22 @@ SHELL_CLASSES = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW"
 SHELL_EXES = {"shellexperiencehost.exe", "shellhost.exe", "startmenuexperiencehost.exe",
               "searchhost.exe", "searchapp.exe", "lockapp.exe"}
 
-STUCK_SECONDS = 4          # app still playing on the old speakers this long after a switch = stuck
+SWITCH_TRIES = 3            # a failed switch (often an app still starting up) is tried this many times,
+RETRY_SECONDS = 3           # this far apart, before telling the user
+STUCK_SECONDS = 4         # app still playing on the old speakers this long after a switch = stuck
 EXTENSION_MAX_AGE = 75       # seconds; extension heartbeats every 30s
 
 BROWSER_EXES = {"chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe"}
+# What the browser helper calls each browser (its brand name) -> the browser's program
+BROWSER_BRANDS = {"google chrome": "chrome.exe", "microsoft edge": "msedge.exe", "brave": "brave.exe",
+                  "vivaldi": "vivaldi.exe", "opera": "opera.exe"}
+
+
+def report_from(browser, exes):
+    """Is a helper report (from the browser it names) about one of these programs? Unknown names: maybe."""
+    b = browser.lower()
+    known = [exe for brand, exe in BROWSER_BRANDS.items() if brand in b]
+    return not known or any(exe in exes for exe in known)
 
 # When walking up from an audio process to find "its" window, stop at these.
 # (Otherwise a windowless helper launched from Explorer/Steam would follow
@@ -356,15 +367,6 @@ def list_sessions(flow=E_RENDER):
             if state == SESSION_ACTIVE:
                 entry["active"].add(dev_id)
     return result
-
-
-def set_app_volume(info, level):
-    """Set an app's own volume (its Volume mixer slider) on all its sessions; level 0-100."""
-    for ctl in info["sessions"]:
-        try:
-            ctl.QueryInterface(ISimpleAudioVolume).SetMasterVolume(level / 100, None)
-        except Exception:
-            pass  # session ended meanwhile
 
 
 class PolicyConfig:
@@ -662,12 +664,18 @@ class AudibleStore:
         self.on_update()   # a tab started/stopped playing -> re-check right away
 
     def audible(self):
-        """[(started_at, activeTitle)] for fresh reports."""
+        """[(started_at, activeTitle, browser)] for fresh reports."""
         now = time.time()
         with self.lock:
-            return [(self.first_seen[k], (w.get("activeTitle") or "").strip())
+            return [(self.first_seen[k], (w.get("activeTitle") or "").strip(), k[0])
                     for k, w in self.windows.items()
                     if now - self.updated.get(k[0], 0) < EXTENSION_MAX_AGE]
+
+    def connected(self):
+        """Browsers whose helper has reported recently (it checks in every 30 s)."""
+        now = time.time()
+        with self.lock:
+            return sorted(b for b, t in self.updated.items() if now - t < EXTENSION_MAX_AGE)
 
 
 def start_extension_listener(store, port):
@@ -855,7 +863,8 @@ class Router:
         self.failed_notified = set()   # (app, device id) switches we've already told the user failed
         self.missing_since = {}        # monitor key -> when an app first wanted its missing speaker
         self.missing_notified = set()
-        self.vol_applied = {}          # pid -> (volume, devices) last applied, so we only set it on changes
+        self.failures = {}             # (pid, flow) -> (device id, attempts, last try) for failed switches
+        self.last_helper = None
         self.notify = lambda msg: log.info("NOTICE: %s", msg)
         self.on_change = lambda: None   # set by the tray to rebuild its menu and tooltip
         self.last_summary = None
@@ -891,14 +900,20 @@ class Router:
         self.wake.set()
         self.on_change()   # tooltip shows "(paused)"
 
+    def helper_status(self):
+        """For the tray: is the browser helper reporting?"""
+        if not self.store:
+            return "Browser helper: off"
+        browsers = self.store.connected()
+        return f"Browser helper: connected ({', '.join(browsers)})" if browsers else "Browser helper: not connected"
+
     def summary(self):
-        """Tray tooltip: each screen's speaker and volume. Windows cuts tooltips at 127 characters."""
+        """Tray tooltip: each screen's speaker. Windows cuts tooltips at 127 characters."""
         lines = [APP_NAME + (" (paused)" if self.paused else "")]
         for key, title in self.screens:
             out = self.targets.get(key, (None, None))[0]
             name = short_device_name(out) if out else "no speaker"
-            level = self.volume(key)
-            lines.append(f"{title.replace(' screen', '')}: {name}" + (f", {level}%" if level is not None else ""))
+            lines.append(f"{title.replace(' screen', '')}: {name}")
         text = "\n".join(lines)
         return text if len(text) <= 127 else text[:126] + "…"
 
@@ -911,18 +926,14 @@ class Router:
             self.notify("Couldn't put apps back on their normal speakers. To do it by hand: "
                         "Settings → System → Sound → Volume mixer → Reset.")
             return
-        # apps whose volume we changed go back to 100%
-        for pid, info in list_sessions(E_RENDER).items():
-            if pid in self.vol_applied:
-                set_app_volume(info, 100)
-        self.vol_applied.clear()
         # forget what we set, so resuming re-routes everything instead of waiting on stale entries
         self.pending.clear()
         self.routed.clear()
         self.routed_in.clear()
         self.pinned.clear()
         self.warned.clear()
-        log.info("All apps back on Default (and 100% volume)")
+        self.failures.clear()
+        log.info("All apps back on Default")
         self._restore_default()
 
     # -- update notice
@@ -971,40 +982,6 @@ class Router:
     def choice(self, key, kind):
         return self.state["screens"].get(key, {}).get(kind)
 
-    def volume(self, key):
-        """This screen's app volume (0-100), or None if never set (then apps' volumes are left alone)."""
-        return self.choice(key, "volume")
-
-    def set_volume(self, key, level):
-        """Tray Volume menu: a level 0-100, or None for "App's own volume"."""
-        with _state_lock:
-            screen = self.state["screens"].setdefault(key, {})
-            if level is None:
-                screen.pop("volume", None)
-            else:
-                screen["volume"] = int(level)
-            save_state(self.state)
-        self.wake.set()
-
-    def _apply_volume(self, pid, name, key, info):
-        """
-        Give an app its screen's volume, but only when something changed: the app arrived on
-        this screen, moved to another device, or the level changed. Re-applying every check
-        would fight volume sliders inside apps (e.g. Spotify's).
-        """
-        level = self.volume(key)
-        if level is None:
-            if pid in self.vol_applied:   # we'd changed it, and its screen no longer sets one: back to 100%
-                set_app_volume(info, 100)
-                del self.vol_applied[pid]
-            return
-        stamp = (key, level, frozenset(info["endpoints"]))
-        if self.vol_applied.get(pid) == stamp:
-            return
-        set_app_volume(info, level)
-        self.vol_applied[pid] = stamp
-        log.debug("%s (pid %s) volume -> %d%%", name, pid, level)
-
     def auto_mic(self, out):
         """A Bluetooth headset's own mic when it's the screen's output, otherwise the usual non-Bluetooth mic."""
         if out and out["bluetooth"] and out["base"]:
@@ -1018,7 +995,7 @@ class Router:
         """
         The --setup entry for a screen. A duplicated pair that --setup didn't pair itself uses an
         external member's pairing (duplicating usually means watching/presenting on the big screen).
-        Its tray picks and volume are still remembered separately, under its own key.
+        Its tray picks are still remembered separately, under its own key.
         """
         pairs = self.cfg["monitors"]
         if key in pairs:
@@ -1150,9 +1127,13 @@ class Router:
     def _refresh_devices(self):
         now = time.monotonic()
         if now - self.dev_refresh > DEVICE_REFRESH_SECONDS:
+            before = {d["id"] for d in self.outputs + self.inputs}
             # Call-mode ("Hands-Free") outputs are left out: they'd always sound like a phone call.
             self.outputs = [d for d in list_devices(E_RENDER) if not d["hands_free"]]
             self.inputs = list_devices(E_CAPTURE)
+            appeared = {d["id"] for d in self.outputs + self.inputs} - before
+            for k in [k for k, f in self.failures.items() if f[0] in appeared]:
+                del self.failures[k]   # a device that (re)connected gets fresh tries
             self.default_mic = default_device_id(E_CAPTURE)
             self.default_output = default_device_id(E_RENDER)
             self.dev_refresh = now
@@ -1228,11 +1209,16 @@ class Router:
                 self.state["last_screen"][app] = key
                 save_state(self.state)
 
-    def _browser_window(self, chain_pids, wins):
+    def _browser_window(self, chain, wins):
         """The browser window that's actually playing, per the extension (newest wins)."""
         if not self.store:
             return None
-        audible = [a for a in self.store.audible() if a[1]]
+        exes = {n.lower() for _, n in chain}
+        # Only this browser's own reports: a YouTube tab playing in Edge mustn't steer a silent
+        # Chrome window that happens to show the same title.
+        audible = [(started, title) for started, title, browser in self.store.audible()
+                   if title and report_from(browser, exes)]
+        chain_pids = [p for p, _ in chain]
         if not audible:
             return None
         cands = [w for p in chain_pids for w in wins.get(p, [])]
@@ -1245,7 +1231,40 @@ class Router:
                     break
         return best[1] if best else None
 
-    def _route(self, pid, name, target, flow=E_RENDER):
+    def _route_mic(self, pid, name, mic, now):
+        """Give an app its screen's mic, retrying a failed switch a few times."""
+        if self.routed_in.get(pid) == mic["id"]:
+            self._settled(pid, E_CAPTURE, mic["id"])
+            return
+        if self._try_now(pid, E_CAPTURE, mic["id"], now) and self._switch(pid, name, mic, E_CAPTURE, now):
+            self.routed_in[pid] = mic["id"]
+
+    def _settled(self, pid, flow, tid):
+        """The app is on the device it should be on: failed tries at another one no longer count,
+        so picking that one again later gets fresh tries."""
+        f = self.failures.get((pid, flow))
+        if f and f[0] != tid:
+            del self.failures[(pid, flow)]
+
+    def _try_now(self, pid, flow, tid, now):
+        """First try at a switch, or a retry of a failed one: a few seconds apart, a few times."""
+        f = self.failures.get((pid, flow))
+        if not f or f[0] != tid:
+            return True
+        return f[1] < SWITCH_TRIES and now - f[2] >= RETRY_SECONDS
+
+    def _switch(self, pid, name, target, flow, now, tell=True):
+        """One try at a switch, keeping count of failures. Only the last failed try tells the user."""
+        f = self.failures.get((pid, flow))
+        tries = f[1] + 1 if f and f[0] == target["id"] else 1
+        ok = self._route(pid, name, target, flow, last_try=tell and tries >= SWITCH_TRIES)
+        if ok:
+            self.failures.pop((pid, flow), None)
+        else:
+            self.failures[(pid, flow)] = (target["id"], tries, now)
+        return ok
+
+    def _route(self, pid, name, target, flow=E_RENDER, last_try=True):
         start = time.perf_counter()
         arrow = "->" if flow == E_RENDER else "mic ->"
         try:
@@ -1259,7 +1278,7 @@ class Router:
                 self.wake.set()
                 return False
             log.warning("Couldn't route %s (pid %s) %s %s: %s", name or "?", pid, arrow, target["name"], e)
-            if (name, target["id"]) not in self.failed_notified:
+            if last_try and (name, target["id"]) not in self.failed_notified:
                 self.failed_notified.add((name, target["id"]))
                 app = name.removesuffix(".exe") if name else "An app"
                 self.notify(f"Couldn't move {app} to {friendly_name(target, self.monitor_names)}. "
@@ -1374,9 +1393,9 @@ class Router:
         self._refresh_monitors()
         self._update_targets()
         self._follow_default()
-        summary = self.summary()
-        if summary != self.last_summary:   # e.g. a volume pick: refresh the tooltip
-            self.last_summary = summary
+        shown = (self.summary(), self.helper_status())
+        if shown != self.last_summary:   # e.g. a speaker pick, or the browser helper (dis)connected
+            self.last_summary = shown
             self.on_change()
         sessions = list_sessions(E_RENDER)
         # Apps that play or record get their mic set too, so the right one is ready before a call starts.
@@ -1394,15 +1413,12 @@ class Router:
                 continue
             name, app, key = found
             out, mic = self.targets.get(key, (None, None))
-            if mic and self.routed_in.get(pid) != mic["id"]:
-                self._route(pid, name, mic, E_CAPTURE)
-                self.routed_in[pid] = mic["id"]
+            if mic:
+                self._route_mic(pid, name, mic, now)
             if out and pid in sessions:
                 self._route_output(pid, name, app, out, sessions[pid], now)
             elif pid in sessions:
                 self._speaker_missing(key, app)
-            if pid in sessions:
-                self._apply_volume(pid, name, key, sessions[pid])
 
         for pid in [p for p in self.pending if p not in sessions]:
             del self.pending[pid]
@@ -1410,8 +1426,8 @@ class Router:
             del self.routed[pid]
         for pid in [p for p in self.pinned if p not in sessions]:
             del self.pinned[pid]
-        for pid in [p for p in self.vol_applied if p not in sessions]:
-            del self.vol_applied[pid]
+        for k in [k for k in self.failures if k[0] not in pids]:
+            del self.failures[k]
         for pid in [p for p in self.routed_in if p not in pids]:
             del self.routed_in[pid]
         for pid in [p for p in self.chains if p not in pids]:
@@ -1431,7 +1447,7 @@ class Router:
         chain_pids = [p for p, _ in chain]
         is_browser = any(n.lower() in BROWSER_EXES for _, n in chain)
 
-        hwnd = self._browser_window(chain_pids, wins) if is_browser else None
+        hwnd = self._browser_window(chain, wins) if is_browser else None
         if not hwnd:
             hwnd = pick_window(chain_pids, wins, fg)
 
@@ -1452,29 +1468,34 @@ class Router:
             self.pending.pop(pid, None)
             self.routed.pop(pid, None)
             self.warned.discard(pid)
-            if self.pinned.get(pid) != tid:
+            self._settled(pid, E_RENDER, tid)
+            if self.pinned.get(pid) != tid and self._try_now(pid, E_RENDER, tid, now):
                 # It's on the right speakers only because they're the default. Pin it there, or it
                 # would follow the default to the other screen's speakers as you click between screens.
-                self.pinned[pid] = tid
-                self._route(pid, name, target)
+                if self._switch(pid, name, target, E_RENDER, now, tell=False):
+                    self.pinned[pid] = tid
             return
 
         r = self.routed.get(pid)
         if r and r[0] == tid:
-            # already switched it - is it still playing on the old speakers?
-            if info["active"] and now - r[1] > STUCK_SECONDS and pid not in self.warned:
-                self.warned.add(pid)
-                self._handle_stuck(pid, name, app, target)
-            return
+            if (pid, E_RENDER) in self.failures:
+                if not self._try_now(pid, E_RENDER, tid, now):
+                    return   # the switch failed: wait to try again (or we've given up)
+            else:
+                # already switched it - is it still playing on the old speakers?
+                if info["active"] and now - r[1] > STUCK_SECONDS and pid not in self.warned:
+                    self.warned.add(pid)
+                    self._handle_stuck(pid, name, app, target)
+                return
 
         if self.debounce and self.pending.get(pid) != tid:
             self.pending[pid] = tid  # no window hooks: wait one more tick so a half-dragged window doesn't flip-flop
             return
 
         self.pending.pop(pid, None)
-        self.routed[pid] = (tid, now)   # recorded even on failure, so a failing switch isn't retried every check
-        self.pinned[pid] = tid
-        if self._route(pid, name, target):
+        self.routed[pid] = (tid, now)   # recorded even on failure: retries are paced by _try_now
+        if self._switch(pid, name, target, E_RENDER, now):
+            self.pinned[pid] = tid
             self.warned.discard(pid)
         else:
             self.warned.add(pid)        # it failed, it didn't "ignore" the switch - no stuck notice
@@ -1693,28 +1714,10 @@ def run_tray(router, worker):
                   for d, label in zip(router.inputs, labels(router.inputs))]
         return items
 
-    def volume_items(key):
-        """A vertical list of levels, top = loudest, standing in for a slider (tray menus can't hold one)."""
-        current = router.volume(key)
-
-        def set_to(level):   # pystray only accepts actions taking (icon, item), so bind via a closure
-            return lambda icon, item: router.set_volume(key, level)
-
-        items = [pystray.MenuItem("App's own volume", set_to(None), radio=True,
-                                  checked=lambda item: current is None),
-                 pystray.Menu.SEPARATOR]
-        items += [pystray.MenuItem(f"{level}%", set_to(level), radio=True,
-                                   checked=lambda item, level=level: current == level)
-                  for level in range(100, -1, -10)]
-        return items
-
     def screen_items():
         return [pystray.MenuItem(title, pystray.Menu(
                     pystray.MenuItem("Speakers", pystray.Menu(lambda key=key: device_items(key, "output"))),
-                    pystray.MenuItem("Microphone", pystray.Menu(lambda key=key: device_items(key, "input"))),
-                    pystray.MenuItem(lambda item, key=key: f"Volume ({router.volume(key)}%)"
-                                     if router.volume(key) is not None else "Volume",
-                                     pystray.Menu(lambda key=key: volume_items(key)))))
+                    pystray.MenuItem("Microphone", pystray.Menu(lambda key=key: device_items(key, "input")))))
                 for key, title in router.screens]
 
     def update_items():
@@ -1736,6 +1739,7 @@ def run_tray(router, worker):
                              lambda icon, item: router.set_update_checks(not router.cfg.get("check_for_updates", True)),
                              checked=lambda item: router.cfg.get("check_for_updates", True)),
             pystray.MenuItem("Open log", lambda icon, item: os.startfile(LOG_PATH)),
+            pystray.MenuItem(lambda item: router.helper_status(), None, enabled=False),
             pystray.MenuItem("Restart", restart),   # also how edits to the settings file take effect
         )),
         pystray.MenuItem("Quit", quit_app),
@@ -1764,7 +1768,7 @@ def run_tray(router, worker):
         icon.visible = True
         if router.first_run:
             notify("Audio Follow is running. Each app's sound now follows its window to that screen's "
-                   "speakers. Right-click this speaker icon to change a screen's speakers, mic or volume.")
+                   "speakers. Right-click this speaker icon to change a screen's speakers or mic.")
 
     icon.run(setup=setup)
     worker.join(timeout=3)

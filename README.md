@@ -4,7 +4,8 @@ Plays each app's sound on the speakers of the screen its window is on.
 
 Watching a video on your monitor? It plays from the monitor's speakers. Drag the window to your
 laptop screen and the sound moves to the laptop speakers the moment you let go. Your mic follows
-too, and you can give each screen its own speakers, headphones, mic and volume.
+too, you can give each screen its own speakers, headphones and mic, and the volume slider and
+volume keys control the screen you're in.
 
 Turn your sound on (the video starts muted):
 
@@ -38,16 +39,13 @@ Right-click the speaker icon:
 - **Speakers**: where apps on that screen play. Pick headphones, another speaker, anything connected.
 - **Microphone**: what apps on that screen record from. *Automatic* uses your headset's mic when
   that screen plays to a headset, otherwise your usual mic.
-- **Volume**: makes the apps on that screen quieter, e.g. a game on the laptop at 40% while a video
-  on the monitor stays at 100%. *App's own volume* leaves apps alone (the default). This is on top
-  of the normal Windows volume.
 - **The Windows volume slider and volume keys** control the speakers of the screen you're in: click
   a window on the other screen and they switch to its speakers. (Windows' own sounds, like
   notifications, play there too. Calls keep the device Windows uses for calls.) Picking a device
   in Windows' own sound menu (the **>** next to the slider) works too: the screen you're in
   switches to it.
 - **Paused** and **Quit** put everything back the way Windows would have it without Audio Follow:
-  every app on Windows' normal speakers at its own volume, and Windows' speaker choice (including
+  every app on Windows' normal speakers, and Windows' speaker choice (including
   headphones that connected in the meantime).
 
 Hover over the icon to see what each screen is using.
@@ -99,7 +97,8 @@ Some apps only pick up a new mic when the next call starts, so rejoin if a mic c
 
 - **Sound didn't move:** check the app's own speaker setting is on *Default* (see above), or
   close and reopen the app.
-- **Browser sound follows the wrong window:** make sure the helper extension is loaded.
+- **Browser sound follows the wrong window:** make sure the helper extension is loaded. Right-click
+  the icon → **More**: it should say *Browser helper: connected*.
 - **A screen plays on the wrong speakers:** right-click the icon → that screen → **Speakers**.
 - **Put everything back to normal:** **Quit** Audio Follow. Or in Windows: Settings → System →
   Sound → Volume mixer → **Reset**.

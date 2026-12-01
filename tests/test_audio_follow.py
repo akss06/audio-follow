@@ -137,11 +137,10 @@ class Tooltip(RouterTest):
         self.assertEqual(af.short_device_name(OUTPUTS[0]), "Speakers")
         self.assertEqual(af.short_device_name(OUTPUTS[2]), "Buds")
 
-    def test_summary_lists_screens_left_to_right_with_volume(self):
+    def test_summary_lists_screens_left_to_right(self):
         self.r.choose(LAPTOP, "output", BUDS)
-        self.r.set_volume(BENQ, 80)
         self.refresh()
-        self.assertEqual(self.r.summary(), "Audio Follow\nBenQ GW2480: BenQ GW2480, 80%\nLaptop: Buds")
+        self.assertEqual(self.r.summary(), "Audio Follow\nBenQ GW2480: BenQ GW2480\nLaptop: Buds")
 
     def test_summary_shows_paused_and_fits_windows_limit(self):
         self.r.paused = True
@@ -348,61 +347,10 @@ class DuplicateMode(RouterTest):
     def test_duplicate_picks_are_kept_apart_from_extended(self):
         self.use_duplicate()
         self.r.choose(self.dup_key, "output", SPEAKERS)
-        self.r.set_volume(self.dup_key, 70)
         self.refresh()   # back to extended
         self.assertEqual(self.target(BENQ), (BENQ_SPK, MIC))
-        self.assertIsNone(self.r.volume(BENQ))
         self.use_duplicate()
         self.assertEqual(self.target(self.dup_key)[0], SPEAKERS)
-
-
-class Volume(RouterTest):
-    def setUp(self):
-        super().setUp()
-        self.applied = []
-        patcher = mock.patch.object(af, "set_app_volume", lambda info, level: self.applied.append((info["n"], level)))
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.game = {"n": "game", "endpoints": {BUDS}, "sessions": []}
-        self.video = {"n": "video", "endpoints": {BUDS}, "sessions": []}
-
-    def apply(self, pid, info, key):
-        self.r._apply_volume(pid, info["n"], key, info)
-
-    def test_unset_screen_leaves_apps_alone(self):
-        self.apply(1, self.game, LAPTOP)
-        self.assertEqual(self.applied, [])
-
-    def test_each_screen_level_even_on_the_same_headphones(self):
-        self.r.set_volume(LAPTOP, 40)
-        self.r.set_volume(BENQ, 80)
-        self.apply(1, self.game, LAPTOP)
-        self.apply(2, self.video, BENQ)
-        self.assertEqual(self.applied, [("game", 40), ("video", 80)])
-
-    def test_only_reapplied_when_something_changes(self):
-        self.r.set_volume(LAPTOP, 40)
-        self.apply(1, self.game, LAPTOP)
-        self.apply(1, self.game, LAPTOP)                  # nothing changed: in-app sliders stay usable
-        self.r.set_volume(LAPTOP, 55)
-        self.apply(1, self.game, LAPTOP)                  # level changed
-        self.apply(1, dict(self.game, endpoints={SPEAKERS}), LAPTOP)   # moved device
-        self.assertEqual(self.applied, [("game", 40), ("game", 55), ("game", 55)])
-
-    def test_moving_window_takes_the_new_screen_level(self):
-        self.r.set_volume(LAPTOP, 40)
-        self.r.set_volume(BENQ, 80)
-        self.apply(2, self.video, BENQ)
-        self.apply(2, self.video, LAPTOP)
-        self.assertEqual(self.applied, [("video", 80), ("video", 40)])
-
-    def test_back_to_apps_own_volume_restores_100_once(self):
-        self.r.set_volume(LAPTOP, 70)
-        self.apply(1, self.game, LAPTOP)
-        self.r.set_volume(LAPTOP, None)
-        self.apply(1, self.game, LAPTOP)
-        self.apply(1, self.game, LAPTOP)
-        self.assertEqual(self.applied, [("game", 70), ("game", 100)])
 
 
 class NewHeadphones(RouterTest):
@@ -675,6 +623,111 @@ class ExtensionListener(unittest.TestCase):
         self.assertEqual(len(self.store.windows), 1)
 
 
+class BrowserReports(RouterTest):
+    def setUp(self):
+        super().setUp()
+        self.r.store = af.AudibleStore()
+        self.chrome = [(10, "chrome.exe"), (9, "chrome.exe")]
+        self.wins = {9: [af.Win(hwnd=500, area=100, minimised=False, title="YouTube - Google Chrome")]}
+
+    def report(self, browser, title):
+        self.r.store.update({"browser": browser, "windows": [{"windowId": 1, "activeTitle": title}]})
+
+    def test_report_names_are_matched_to_their_browser(self):
+        self.assertTrue(af.report_from("Google Chrome", {"chrome.exe"}))
+        self.assertFalse(af.report_from("Microsoft Edge", {"chrome.exe"}))
+        self.assertTrue(af.report_from("Some New Browser", {"chrome.exe"}))   # unknown: don't rule it out
+
+    def test_another_browsers_report_doesnt_steer_chrome(self):
+        self.report("Microsoft Edge", "YouTube")
+        self.assertIsNone(self.r._browser_window(self.chrome, self.wins))
+        self.report("Google Chrome", "YouTube")
+        self.assertEqual(self.r._browser_window(self.chrome, self.wins), 500)
+
+    def test_helper_status(self):
+        self.assertEqual(self.r.helper_status(), "Browser helper: not connected")
+        self.report("Google Chrome", "")
+        self.assertEqual(self.r.helper_status(), "Browser helper: connected (Google Chrome)")
+        self.r.store.updated["Google Chrome"] -= af.EXTENSION_MAX_AGE + 1   # stopped checking in
+        self.assertEqual(self.r.helper_status(), "Browser helper: not connected")
+        self.r.store = None
+        self.assertEqual(self.r.helper_status(), "Browser helper: off")
+
+
+class Retries(RouterTest):
+    """A switch that fails (often an app still starting) is tried again a few times."""
+
+    def setUp(self):
+        super().setUp()
+        self.tries = []
+        test = self
+
+        class Flaky(FakePolicy):
+            fail = True
+
+            def set_app_device(self, pid, device_id, flow=af.E_RENDER):
+                test.tries.append((device_id, flow))
+                if self.fail:
+                    raise OSError(-2147024809, "The parameter is incorrect")
+        self.r.policy = Flaky()
+        self.r.debounce = False
+        self.info = {"endpoints": {SPEAKERS}, "active": {SPEAKERS}}
+
+    def route(self, now):
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS) + list(INPUTS)):
+            self.r._route_output(7, "Spotify.exe", "Spotify.exe", OUTPUTS[1], self.info, now)
+
+    def test_output_retried_a_few_times_then_tells_you_once(self):
+        for now in (0.0, 1.0, 3.5, 5.0, 7.0, 20.0, 40.0):
+            self.route(now)
+        self.assertEqual(len(self.tries), 3)       # at 0, 3.5 and 7 s; then it gives up
+        self.assertEqual(len(self.notes), 1)       # only after the last try
+
+    def test_a_retry_that_works_stops_retrying(self):
+        self.route(0.0)
+        self.r.policy.fail = False
+        self.route(3.5)
+        self.info = {"endpoints": {BENQ_SPK}, "active": {BENQ_SPK}}   # it moved
+        self.route(10.0)
+        self.assertEqual(len(self.tries), 2)
+        self.assertEqual(self.notes, [])
+        self.assertEqual(self.r.pinned[7], BENQ_SPK)
+
+    def mic(self, device, now):
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS) + list(INPUTS)):
+            self.r._route_mic(7, "Zoom.exe", device, now)
+
+    def mic_tries(self, device_id):
+        return len([t for t in self.tries if t == (device_id, af.E_CAPTURE)])
+
+    def test_mic_failure_fallback_and_recovery(self):
+        laptop_mic, headset = INPUTS
+        self.r.policy.fail = False
+        self.mic(laptop_mic, 0.0)                         # A works
+        self.r.policy.fail = True
+        for now in (10.0, 13.5, 17.0, 30.0):
+            self.mic(headset, now)                        # B fails: 3 tries, then it gives up
+        self.assertEqual(self.mic_tries(BUDS_MIC), 3)
+        self.mic(laptop_mic, 40.0)                        # back on A (it's still there: nothing to do)
+        self.r.policy.fail = False
+        self.mic(headset, 50.0)                           # B again, now working: gets a fresh try
+        self.assertEqual(self.mic_tries(BUDS_MIC), 4)
+        self.assertEqual(self.r.routed_in[7], BUDS_MIC)
+
+    def test_a_reconnected_device_gets_fresh_tries(self):
+        laptop_mic, headset = INPUTS
+        for now in (0.0, 3.5, 7.0):
+            self.mic(headset, now)
+        self.r.outputs, self.r.inputs = list(OUTPUTS), [laptop_mic]       # headset disconnects...
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS) if flow == af.E_RENDER else list(INPUTS)), \
+                mock.patch.object(af, "default_device_id", lambda flow: None):
+            self.r.dev_refresh = 0.0
+            self.r._refresh_devices()                                     # ...and comes back
+        self.r.policy.fail = False
+        self.mic(headset, 8.0)
+        self.assertEqual(self.mic_tries(BUDS_MIC), 4)
+
+
 class TrayMenu(RouterTest):
     def build(self):
         import pystray
@@ -748,7 +801,7 @@ class TrayMenu(RouterTest):
 
     def test_screen_submenu_uses_plain_words(self):
         texts = [i.text for i in self.item(self.build(), "BenQ").submenu.items]
-        self.assertEqual(texts, ["Speakers", "Microphone", "Volume"])
+        self.assertEqual(texts, ["Speakers", "Microphone"])
 
     def test_start_with_windows_checkbox_toggles_the_startup_shortcut(self):
         menu = self.build()
@@ -756,15 +809,6 @@ class TrayMenu(RouterTest):
         with mock.patch.object(af, "set_start_with_windows", calls.append):
             self.item(menu, "Start with Windows")(self.captured["icon"])
         self.assertEqual(calls, [False])
-
-    def test_volume_submenu_sets_and_clears_the_level(self):
-        menu = self.build()
-        volume = self.item(self.item(menu, "BenQ").submenu, "Volume").submenu
-        self.item(volume, "40%")(None)
-        self.assertEqual(self.r.volume(BENQ), 40)
-        self.assertEqual(self.item(self.item(menu, "BenQ").submenu, "Volume").text, "Volume (40%)")
-        self.item(volume, "App's own")(None)
-        self.assertIsNone(self.r.volume(BENQ))
 
     def test_tooltip_is_updated_with_the_menu(self):
         self.build()
@@ -780,7 +824,8 @@ class TrayMenu(RouterTest):
     def test_more_holds_the_rare_items_and_restart_works(self):
         menu = self.build()
         more = self.item(menu, "More").submenu
-        self.assertEqual([i.text for i in more.items], ["Check for updates", "Open log", "Restart"])
+        self.assertEqual([i.text for i in more.items],
+                         ["Check for updates", "Open log", "Browser helper: off", "Restart"])
         self.item(more, "Restart")(self.captured["icon"])
         self.assertTrue(self.r.restarting)
         self.assertTrue(self.captured.get("stopped"))
