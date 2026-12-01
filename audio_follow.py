@@ -55,11 +55,12 @@ from comtypes import CLSCTX_ALL, GUID
 
 try:
     from pycaw.pycaw import (AudioUtilities, IAudioSessionControl2,
-                             IAudioSessionManager2, IMMDeviceEnumerator)
+                             IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume)
 except ImportError:  # older/newer pycaw layouts
     from pycaw.utils import AudioUtilities
     from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
     from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+    from pycaw.api.audioclient import ISimpleAudioVolume
 
 
 # ---------------------------------------------------------------- paths & constants
@@ -229,7 +230,7 @@ def default_device_id(flow):
 def list_sessions(flow=E_RENDER):
     """
     Every app with an audio session on an output (or mic), and which device(s) it's on.
-    Returns {pid: {"endpoints": set(device ids), "active": set(device ids)}}
+    Returns {pid: {"endpoints": set(device ids), "active": set(device ids), "sessions": [controls]}}
     """
     result = {}
     for dev in _active_endpoints(flow):
@@ -252,11 +253,21 @@ def list_sessions(flow=E_RENDER):
                 continue  # multi-process or dying session
             if not pid or state == SESSION_EXPIRED:  # pid 0 = Windows system sounds
                 continue
-            entry = result.setdefault(pid, {"endpoints": set(), "active": set()})
+            entry = result.setdefault(pid, {"endpoints": set(), "active": set(), "sessions": []})
             entry["endpoints"].add(dev_id)
+            entry["sessions"].append(ctl)
             if state == SESSION_ACTIVE:
                 entry["active"].add(dev_id)
     return result
+
+
+def set_app_volume(info, level):
+    """Set an app's own volume (its Volume mixer slider) on all its sessions; level 0-100."""
+    for ctl in info["sessions"]:
+        try:
+            ctl.QueryInterface(ISimpleAudioVolume).SetMasterVolume(level / 100, None)
+        except Exception:
+            pass  # session ended meanwhile
 
 
 class PolicyConfig:
@@ -715,6 +726,7 @@ class Router:
         self.failed_notified = set()   # (app, device id) switches we've already told the user failed
         self.missing_since = {}        # monitor key -> when an app first wanted its missing speaker
         self.missing_notified = set()
+        self.vol_applied = {}          # pid -> (volume, devices) last applied, so we only set it on changes
         self.notify = lambda msg: log.info("NOTICE: %s", msg)
         self.on_change = lambda: None   # set by the tray to rebuild its menu
 
@@ -758,15 +770,48 @@ class Router:
             log.warning("Couldn't reset apps: %s", e)
             self.notify("Couldn't put apps back on Default - use Volume mixer -> Reset instead.")
             return
+        # apps whose volume we changed go back to 100%
+        for pid, info in list_sessions(E_RENDER).items():
+            if pid in self.vol_applied:
+                set_app_volume(info, 100)
+        self.vol_applied.clear()
         # forget what we set, so resuming re-routes everything instead of waiting on stale entries
         self.pending.clear()
         self.routed.clear()
         self.routed_in.clear()
         self.warned.clear()
-        log.info("All apps back on Default")
+        log.info("All apps back on Default (and 100% volume)")
 
     def choice(self, key, kind):
         return self.state["screens"].get(key, {}).get(kind)
+
+    def volume(self, key):
+        """This screen's app volume (0-100), or None if never set (then apps' volumes are left alone)."""
+        return self.choice(key, "volume")
+
+    def set_volume(self, key, level, save=True):
+        """Volume window: called continuously while a slider moves, with save=True on release."""
+        with _state_lock:
+            self.state["screens"].setdefault(key, {})["volume"] = int(level)
+            if save:
+                save_state(self.state)
+        self.wake.set()
+
+    def _apply_volume(self, pid, name, key, info):
+        """
+        Give an app its screen's volume, but only when something changed: the app arrived on
+        this screen, moved to another device, or the slider moved. Re-applying every check
+        would fight volume sliders inside apps (e.g. Spotify's).
+        """
+        level = self.volume(key)
+        if level is None:
+            return
+        stamp = (level, frozenset(info["endpoints"]))
+        if self.vol_applied.get(pid) == stamp:
+            return
+        set_app_volume(info, level)
+        self.vol_applied[pid] = stamp
+        log.debug("%s (pid %s) volume -> %d%%", name, pid, level)
 
     def auto_mic(self, out):
         """A Bluetooth headset's own mic when it's the screen's output, otherwise the usual non-Bluetooth mic."""
@@ -981,11 +1026,15 @@ class Router:
                 self._route_output(pid, name, app, out, sessions[pid], now)
             elif pid in sessions:
                 self._speaker_missing(key, app)
+            if pid in sessions:
+                self._apply_volume(pid, name, key, sessions[pid])
 
         for pid in [p for p in self.pending if p not in sessions]:
             del self.pending[pid]
         for pid in [p for p in self.routed if p not in sessions]:
             del self.routed[pid]
+        for pid in [p for p in self.vol_applied if p not in sessions]:
+            del self.vol_applied[pid]
         for pid in [p for p in self.routed_in if p not in pids]:
             del self.routed_in[pid]
         for pid in [p for p in self.chains if p not in pids]:
@@ -1160,6 +1209,51 @@ def _make_icon():
     return img
 
 
+_volume_window_open = threading.Event()
+
+
+def show_volume_window(router):
+    """Small always-on-top window with a volume slider per connected screen (runs in its own thread)."""
+    if _volume_window_open.is_set():
+        return
+    _volume_window_open.set()
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+        root.title(f"{APP_NAME} - volume")
+        root.attributes("-topmost", True)
+        root.resizable(False, False)
+        tk.Label(root, justify="left", anchor="w",
+                 text="Volume of the apps on each screen.\n"
+                      "Screens you never set keep each app's own volume.").pack(fill="x", padx=12, pady=(10, 0))
+        for key, title in router.screens:
+            level = router.volume(key)
+            scale = tk.Scale(root, label=title, from_=0, to=100, orient="horizontal", length=320)
+            scale.set(100 if level is None else level)
+            # attach the callback after set(), so just opening the window doesn't start managing a screen
+            scale.config(command=lambda v, key=key: router.set_volume(key, int(float(v)), save=False))
+            scale.bind("<ButtonRelease-1>", lambda e, key=key, s=scale: router.set_volume(key, s.get()))
+            scale.pack(padx=12, pady=4)
+
+        def close():
+            with _state_lock:
+                save_state(router.state)   # catches keyboard changes, which have no button release
+            root.destroy()
+        root.protocol("WM_DELETE_WINDOW", close)
+        tk.Button(root, text="Close", width=10, command=close).pack(pady=(4, 10))
+
+        # just above the tray, bottom-right of the main screen's work area
+        root.update_idletasks()
+        work = win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0)))["Work"]
+        root.geometry(f"+{work[2] - root.winfo_width() - 16}+{work[3] - root.winfo_height() - 16}")
+        root.focus_force()
+        root.mainloop()
+    except Exception:
+        log.exception("Volume window failed")
+    finally:
+        _volume_window_open.clear()
+
+
 def run_tray(router, worker):
     import pystray
 
@@ -1203,6 +1297,8 @@ def run_tray(router, worker):
                 for key, title in router.screens]
 
     menu = pystray.Menu(lambda: screen_items() + [
+        pystray.MenuItem("Volume…", lambda icon, item: threading.Thread(
+            target=show_volume_window, args=(router,), daemon=True).start()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Paused", toggle_pause, checked=lambda item: router.paused),
         pystray.MenuItem("Reload config", lambda icon, item: router.reload_config()),
