@@ -518,6 +518,19 @@ class DefaultFollowsYou(RouterTest):
         r._follow_default()
         self.assertEqual(self.defaults(), [])                   # not undone
 
+    def test_sound_menu_pick_counts_before_we_ever_moved_the_default(self):
+        # At start (or after Resume) the default can already be the right one, so we never set it.
+        r = self.r
+        r.default_output = SPEAKERS
+        r.connected_at = {SPEAKERS: 0.0, BENQ_SPK: 0.0, BUDS: 0.0}
+        r._follow_default()
+        r.default_output = BUDS                                 # you picked the earbuds next to the slider
+        r._adopt_default_pick(100.0)
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP)[0], BUDS)
+        r._follow_default()
+        self.assertEqual(self.defaults(), [])                   # not undone
+
     def test_windows_switching_to_a_just_connected_device_is_not_your_pick(self):
         r = self.r
         r.expected_default, r.default_output = SPEAKERS, BUDS

@@ -1391,6 +1391,10 @@ class Router:
         volume keys and speaker icon are about what you're hearing. Apps aren't moved by this:
         each one is pinned to its own screen's speakers (see _route_output).
         """
+        if self.expected_default is None:
+            # At start or after Resume, before we've set it: a later change to it is then a pick,
+            # even when it already was the right one and we never needed to set it.
+            self.expected_default = self.default_output
         out = self.targets.get(self._active_screen(), (None, None))[0]
         if not out or out["id"] == self.default_output or out["id"] in self.default_failed:
             return
