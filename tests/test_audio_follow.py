@@ -708,6 +708,22 @@ class PauseQuitRestart(RouterTest):
         self.stop(t)
         self.assertEqual(policy.calls.count("reset"), 0)
 
+    def test_quit_waits_for_engine_cleanup_before_resetting_audio(self) -> None:
+        worker, policy = self.run_router()
+        engine = mock.Mock(done=threading.Event(), restored=set())
+        self.r.slide_stopping = (engine, "spotify.exe")
+        self.r.stop_event.set()
+        self.r.wake.set()
+        try:
+            worker.join(0.05)
+            self.assertTrue(worker.is_alive())
+            self.assertNotIn("reset", policy.calls)
+        finally:
+            engine.done.set()
+            worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertIn("reset", policy.calls)
+
 
 class ExtensionListener(unittest.TestCase):
     def setUp(self):
@@ -781,6 +797,24 @@ class Forgetting(RouterTest):
                 mock.patch.object(r, "_refresh_monitors", lambda: None):
             r.tick()
         self.assertEqual((r.chains, r.pinned, r.routed_in, r.failures), ({}, {}, {}, {}))
+
+
+class OwnProgram(RouterTest):
+    def test_other_copies_of_our_program_are_left_alone(self):
+        # Windows keeps the speaker per program file: moving another pythonw.exe would move us too.
+        r = self.r
+        seen = []
+        sessions = {7: {"endpoints": {SPEAKERS}, "active": {SPEAKERS}, "sessions": []},
+                    8: {"endpoints": {SPEAKERS}, "active": {SPEAKERS}, "sessions": []}}
+        with mock.patch.object(af, "list_sessions", lambda flow=af.E_RENDER: sessions), \
+                mock.patch.object(af, "same_program_as_us", lambda pid: pid == 8), \
+                mock.patch.object(af, "windows_by_pid", lambda: {}), \
+                mock.patch.object(af.win32gui, "GetForegroundWindow", lambda: 0), \
+                mock.patch.object(r, "_screen_for", lambda pid, wins, fg: seen.append(pid)), \
+                mock.patch.object(r, "_refresh_devices", lambda: None), \
+                mock.patch.object(r, "_refresh_monitors", lambda: None):
+            r.tick()
+        self.assertEqual(seen, [7])
 
 
 class MenuRebuild(RouterTest):
@@ -989,11 +1023,848 @@ class TrayMenu(RouterTest):
     def test_more_holds_the_rare_items_and_restart_works(self):
         menu = self.build()
         more = self.item(menu, "More").submenu
-        self.assertEqual([i.text for i in more.items],
-                         ["Check for updates", "Open log", "Browser helper: off", "Restart"])
+        self.assertEqual([i.text for i in more.items if i.visible],
+                         ["Check for updates", "Slide sound while dragging", "Open log",
+                          "Browser helper: off", "Restart"])
+        slide = self.item(more, "Slide sound while dragging")
+        self.assertFalse(slide.checked)                         # off until you turn it on
+        with mock.patch.object(af, "save_config", lambda cfg: None):
+            slide(self.captured["icon"])
+        self.assertTrue(self.r.cfg["slide_sound"])
+        self.assertTrue(self.item(more, "Line up speakers").visible)   # offered once sliding is on
+        lean = self.item(more, "Left/right follows the window")
+        self.assertTrue(lean.visible)
+        self.assertFalse(lean.checked)                          # its own switch, off until you turn it on
+        with mock.patch.object(af, "save_config", lambda cfg: None):
+            lean(self.captured["icon"])
+        self.assertTrue(self.r.cfg["slide_pan"])
+        self.assertTrue(self.r.cfg["slide_sound"])              # sliding itself is unchanged
         self.item(more, "Restart")(self.captured["icon"])
         self.assertTrue(self.r.restarting)
         self.assertTrue(self.captured.get("stopped"))
+
+
+LAPTOP_RECT, BENQ_RECT = (0, 0, 1920, 1080), (-1920, -60, 0, 1020)   # BenQ on the left, real pixels
+SCREEN_RECTS = {LAPTOP: LAPTOP_RECT, BENQ: BENQ_RECT}
+
+
+def window_at(share_on_benq, width=1000):
+    """A window straddling the edge with this share of it on the BenQ."""
+    left = -share_on_benq * width
+    return (left, 100, left + width, 700)
+
+
+def window_centred(x, width=1000):
+    return (x - width / 2, 100, x + width / 2, 700)
+
+
+class DeskMix(unittest.TestCase):
+    """How a dragged window's sound is spread over the speakers (pure maths, no Windows)."""
+    OUT = {LAPTOP: SPEAKERS, BENQ: BENQ_SPK}
+
+    def mix(self, rect, outputs=None, lined_up=True):
+        return {d: (round(x, 3), round(g, 3)) for d, (x, g) in
+                af.desk_mix(rect, SCREEN_RECTS, outputs or self.OUT, lined_up).items()}
+
+    def test_on_one_screen_it_plays_in_plain_stereo(self):
+        self.assertEqual(self.mix(window_centred(600))[SPEAKERS], (0.0, 1.0))
+        self.assertEqual(self.mix(window_centred(1440))[SPEAKERS], (0.0, 1.0))
+        self.assertEqual(self.mix(window_centred(960))[BENQ_SPK][1], 0.0)    # the other screen is silent
+
+    def test_left_right_follows_the_window_on_one_screen_when_turned_on(self):
+        mix = af.desk_mix(window_centred(600), SCREEN_RECTS, self.OUT, True, pan=True)
+        self.assertEqual(round(mix[SPEAKERS][0], 3), -0.375)
+
+    def test_panning_grows_only_while_it_straddles_the_edge(self):
+        pans = [abs(self.mix(window_at(share))[SPEAKERS][0]) for share in (0.0, 0.1, 0.3, 0.5)]
+        self.assertEqual(pans[0], 0.0)
+        self.assertEqual(pans, sorted(pans))                      # more the nearer halfway
+        self.assertEqual(pans[-1], 1.0)
+
+    def test_across_the_edge_both_play_by_how_much_of_the_window_each_has(self):
+        m = self.mix(window_at(0.3))
+        self.assertAlmostEqual(m[SPEAKERS][1] ** 2 + m[BENQ_SPK][1] ** 2, 1.0, places=2)   # even loudness
+        self.assertAlmostEqual(m[BENQ_SPK][1] ** 2, 0.3, places=2)
+        half = self.mix(window_at(0.5))
+        self.assertEqual(half[SPEAKERS], (-1.0, 0.707))       # laptop's left speaker...
+        self.assertEqual(half[BENQ_SPK], (1.0, 0.707))        # ...and the BenQ's right, side by side
+
+    def test_speakers_not_lined_up_hand_over_quickly(self):
+        self.assertEqual(self.mix(window_at(0.3), lined_up=False)[BENQ_SPK][1], 0.0)
+        self.assertEqual(self.mix(window_at(0.7), lined_up=False)[SPEAKERS][1], 0.0)
+        self.assertEqual(self.mix(window_at(0.5), lined_up=False)[SPEAKERS][1], 0.707)
+
+    def test_three_screens_always_leave_one_playing(self):
+        third = "MONITOR\\THIRD"
+        screens = dict(SCREEN_RECTS, **{third: (1920, 0, 3840, 1080)})
+        outputs = dict(self.OUT, **{third: BUDS})
+        for lined_up in (False, True):
+            for left in range(-1900, 1900, 50):
+                for width in (500, 2500, 4500, 5600):
+                    mix = af.desk_mix((left, 100, left + width, 700), screens, outputs, lined_up)
+                    loudness = sum(g * g for _x, g in mix.values())     # equal power: 1 is full
+                    self.assertGreaterEqual(loudness, 0.5, (left, width, lined_up))
+        # Spread over all three with none holding half of it: the one holding most plays.
+        wide = af.desk_mix((-1300, 100, 3200, 700), screens, outputs, False)
+        self.assertEqual(round(wide[SPEAKERS][1], 3), 1.0)
+
+    def test_shared_speakers_are_never_panned(self):
+        same = {LAPTOP: SPEAKERS, BENQ: SPEAKERS}
+        self.assertEqual(self.mix(window_centred(0), same), {SPEAKERS: (0.0, 1.0)})
+        self.assertEqual(self.mix(window_centred(-1440), same), {SPEAKERS: (0.0, 1.0)})   # one set: no panning
+
+
+class PanStereo(unittest.TestCase):
+    def test_a_side_never_gets_louder_than_the_original(self):
+        loud = af.np.full((480, 2), 0.99, af.np.float32)
+        for x in (-1.0, -0.5, 0.0, 0.5, 1.0):
+            self.assertLessEqual(float(af.np.abs(af.pan_stereo(loud, x, x, 1.0, 1.0)).max()), 0.99 + 1e-6)
+
+    def test_panning_moves_the_other_side_over_instead_of_losing_it(self):
+        right_only = af.np.zeros((480, 2), af.np.float32)
+        right_only[:, 1] = 0.5
+        out = af.pan_stereo(right_only, -1.0, -1.0, 1.0, 1.0)     # fully left
+        self.assertAlmostEqual(float(out[:, 0].max()), 0.25)       # it's still there, now on the left
+        self.assertEqual(float(out[:, 1].max()), 0.0)
+
+    def test_changes_ramp_across_the_chunk(self):
+        out = af.pan_stereo(af.np.ones((480, 2), af.np.float32) * 0.5, 0.0, 0.0, 0.0, 1.0)
+        steps = af.np.diff(out[:, 0])
+        self.assertLess(float(steps.max()), 0.002)                 # no jump: a smooth ramp
+
+
+class LevelSteps(unittest.TestCase):
+    """Where the app's level steps land, what we undo on our copy, and what it fades against."""
+
+    def test_the_later_asked_step_wins_where_two_land_together(self):
+        steps = af.LevelSteps()
+        steps.add(100, (0.75, 0.75))
+        steps.add(100, (0.5, 0.25))
+        self.assertEqual(steps.level(af.np.array([99, 100, 500])).tolist(), [[1.0, 1.0], [0.5, 0.25], [0.5, 0.25]])
+
+    def test_leaning_turns_the_far_side_down_to_half_at_most(self):
+        self.assertEqual(af.app_shares(1.0, 0.0), (1.0, 1.0))
+        self.assertEqual(af.app_shares(1.0, -1.0), (1.0, 0.5))
+        self.assertEqual(af.app_shares(1.0, 1.0), (0.5, 1.0))
+        self.assertEqual(af.app_shares(0.0, -1.0), (af.ENGINE_DUCK, af.ENGINE_DUCK))
+
+    def test_the_app_steps_to_the_nearest_level(self):
+        self.assertEqual(af.app_share(1.0), 1.0)
+        self.assertEqual(af.app_share(0.52), 0.5)
+        self.assertEqual(af.app_share(0.0), af.ENGINE_DUCK)
+
+    def test_a_step_is_found_where_the_sound_jumps(self):
+        t = af.np.arange(512) / af.ENGINE_RATE
+        tone = af.np.sin(2 * af.np.pi * 300 * t)[:, None].repeat(2, 1) * 0.5
+        stepped = tone.copy()
+        stepped[64:] *= 0.5
+        self.assertTrue(af.step_here(stepped, 64, 0.5))
+        self.assertFalse(af.step_here(tone, 64, 0.5))           # no jump there: it lands later
+        earlier = tone.copy()
+        earlier[64:] *= 0.875                                   # the jump there is the step before, late
+        self.assertFalse(af.step_here(earlier, 64, 0.75, other=0.875))
+
+    def test_the_drop_to_silent_must_show_in_the_sound(self):
+        music = af.np.full((256, 2), 0.3)
+        self.assertTrue(af.step_landed(music, music * af.ENGINE_DUCK / af.ENGINE_DUCK))
+        self.assertFalse(af.step_landed(music, music * 0.125 / af.ENGINE_DUCK))   # not yet: would be a burst
+        self.assertTrue(af.step_landed(music * 0, music * 1e-7))                   # silence can't burst
+
+
+class ClickArrivals(unittest.TestCase):
+    def test_finds_each_speakers_click(self):
+        rate, asked = af.ENGINE_RATE, 5_000_000_000
+        sig = af.np.random.default_rng(1).normal(0, 0.002, rate * 2).astype(af.np.float32)
+        for due, late_ms, loud in ((0.25, 58.0, 0.3), (0.75, 21.0, 0.1)):
+            i = int((due + late_ms / 1000) * rate)
+            sig[i:i + 240] += af.CLICK * loud
+        stereo = af.np.stack([sig, sig], 1)
+        packets = [(asked + int(k * 1e9 / rate), stereo[k:k + 480]) for k in range(0, len(stereo), 480)]
+        found = af.click_arrivals(packets, asked, {"laptop": 0.25, "benq": 0.75})
+        self.assertAlmostEqual(found["laptop"], 58.0, delta=0.1)
+        self.assertAlmostEqual(found["benq"], 21.0, delta=0.1)
+
+    def test_an_unclear_click_is_left_out(self):
+        rate, asked = af.ENGINE_RATE, 0
+        noise = af.np.random.default_rng(2).normal(0, 0.05, (rate, 2)).astype(af.np.float32)
+        packets = [(int(k * 1e9 / rate), noise[k:k + 480]) for k in range(0, rate, 480)]
+        self.assertEqual(af.click_arrivals(packets, asked, {"laptop": 0.25}), {})
+
+
+class FakeVol:
+    """An app's left/right levels on one speaker, recording every change (and in what order)."""
+
+    def __init__(self, dev, log, levels=(1.0, 1.0)):
+        self.dev, self.log, self.levels = dev, log, list(levels)
+
+    def GetChannelCount(self):
+        return len(self.levels)
+
+    def GetChannelVolume(self, i):
+        return self.levels[i]
+
+    def SetChannelVolume(self, i, level, _context):
+        self.levels[i] = level
+        self.log.append(("level", self.dev, i, level))
+
+
+CHUNK, DC = 512, 0.5
+
+
+class FakeApp:
+    """
+    An app playing a steady level (so every sample shows its level), as the engine captures it. As
+    measured on Windows: a level asked for right after a captured chunk lands ENGINE_STEP_CHUNKS
+    chunks + ENGINE_STEP_OFFSET samples after it, as one jump. `late`: levels that land a chunk
+    later; `never`: levels that never land.
+    """
+
+    def __init__(self, late=(), never=(), stop_after=None, on_chunk=None):
+        self.vol = FakeVol(SPEAKERS, [])
+        self.vol.SetChannelVolume = self.set_level
+        self.steps, self.asked, self.sides, self.captured = [], [], [], 0
+        self.late, self.never, self.stop_after, self.on_chunk = late, never, stop_after, on_chunk
+        self.out = FakeOut()
+        self.engine = None
+
+    def set_level(self, i, level, _context):
+        self.vol.levels[i] = level
+        self.sides.append((i, level))
+        if i == 0:
+            self.asked.append(level)
+        if level not in self.never:
+            late = CHUNK if level in self.late else 0
+            self.steps.append((self.captured + af.ENGINE_STEP_CHUNKS * CHUNK + af.ENGINE_STEP_OFFSET + late, level, i))
+
+    def level(self, n):
+        out = af.np.ones((len(n), 2))
+        for at, level, side in self.steps:
+            out[n >= at, side] = level
+        return out
+
+    def pairs(self):
+        """Every (left, right) asked for, in order."""
+        return [(self.sides[k][1], self.sides[k + 1][1]) for k in range(0, len(self.sides) - 1, 2)]
+
+    def wait(self, _ms):
+        pass
+
+    def read(self):
+        if self.stop_after is not None and self.captured >= self.stop_after * CHUNK:
+            self.engine.stop()
+            return []
+        self.captured += CHUNK
+        if self.on_chunk:
+            self.on_chunk(self)
+        x = (DC * self.level(af.np.arange(self.captured - CHUNK, self.captured))).astype(af.np.float32)
+        return [(time.perf_counter_ns() - int(CHUNK * 1e9 / af.ENGINE_RATE), x)]
+
+
+class FakeOut:
+    """Our stream to the other screen's speakers: keeps what we push."""
+
+    def __init__(self):
+        self.pushed, self.pending = [], af.np.zeros((0, 2), af.np.float32)
+
+    def queued(self):
+        return len(self.pending)
+
+    def push_sound(self, frames):
+        self.pushed.append(frames[:, 0].copy())
+
+    def steady(self, _playing):
+        pass
+
+    def fade_out(self):
+        pass
+
+    def pump(self, _playing=False):
+        pass
+
+    def copy(self):
+        return af.np.concatenate(self.pushed) if self.pushed else af.np.zeros(0)
+
+
+HOME, AWAY = {SPEAKERS: (0.0, 1.0), BENQ_SPK: (0.0, 0.0)}, {SPEAKERS: (0.0, 0.0), BENQ_SPK: (0.0, 1.0)}
+
+
+class EngineLoop(unittest.TestCase):
+    """The engine's loop against a simulated app: the app keeps its own speakers, ours plays on the
+    other screen's (BENQ_SPK)."""
+
+    def run_loop(self, app, mix=lambda chunk: HOME, hand_back_at=None):
+        engine = af.SlideEngine(7, {SPEAKERS: [1.0, 1.0]}, {BENQ_SPK: 0.0}, home=SPEAKERS)
+        engine.mix = mix(0)
+        engine.tracked = {SPEAKERS: {"stream": app.vol}}
+        app.engine = engine
+        chained = app.on_chunk
+
+        def each_chunk(a):
+            engine.mix = mix(a.captured // CHUNK)
+            if hand_back_at is not None and a.captured == hand_back_at * CHUNK:
+                engine.hand_back()
+            if chained:
+                chained(a)
+
+        app.on_chunk = each_chunk
+        with mock.patch.object(af, "app_channels", lambda pid: {SPEAKERS: {"stream": app.vol}}):
+            engine._loop(app, {BENQ_SPK: app.out})
+            engine._restore_all()          # as _run does when the loop ends
+        return engine, app.out.copy() / DC
+
+    def assert_smooth(self, copy):
+        self.assertLess(float(af.np.abs(af.np.diff(copy)).max()), 0.02, "ours jumps (a click)")
+
+    def test_on_its_own_screen_nothing_changes(self):
+        app = FakeApp(stop_after=40)
+        engine, copy = self.run_loop(app)
+        self.assertEqual(app.asked, [])                            # the app's level is never touched
+        self.assertEqual(float(af.np.abs(copy).max()), 0.0)        # and ours is silent
+
+    def test_moving_over_steps_the_app_down_and_ours_up(self):
+        app = FakeApp(stop_after=40)
+        engine, copy = self.run_loop(app, mix=lambda c: HOME if c < 10 else AWAY)
+        self.assertEqual(app.asked[:len(af.ENGINE_LEVELS)], list(af.ENGINE_LEVELS))   # small steps, in order
+        self.assertLessEqual(float(copy.max()), 1.0001)            # its level undone exactly: no burst...
+        self.assert_smooth(copy)                                   # ...and no steps in ours
+        self.assertAlmostEqual(float(copy[-1]), 1.0, places=3)
+        self.assertIsNotNone(engine.stats["took_over_ms"])
+
+    def test_steps_that_land_a_chunk_late_are_followed(self):
+        app = FakeApp(late=af.ENGINE_LEVELS[3:], stop_after=40)    # Windows' delay grew mid-way
+        engine, copy = self.run_loop(app, mix=lambda c: HOME if c < 10 else AWAY)
+        self.assertIsNone(engine.fell_back)
+        self.assertLessEqual(float(copy.max()), 1.0001)
+        self.assert_smooth(copy)
+
+    def test_every_step_landing_late_is_followed(self):
+        app = FakeApp(late=af.ENGINE_LEVELS, stop_after=40)       # each lands where the next was expected
+        engine, copy = self.run_loop(app, mix=lambda c: HOME if c < 10 else AWAY)
+        self.assertIsNone(engine.fell_back)
+        self.assertLessEqual(float(copy.max()), 1.0001)
+        self.assert_smooth(copy)
+
+    def test_every_other_step_late_merges_with_the_next_and_is_followed(self):
+        app = FakeApp(late=af.ENGINE_LEVELS[::2], stop_after=40)
+        engine, copy = self.run_loop(app, mix=lambda c: HOME if c < 10 else AWAY)
+        self.assertIsNone(engine.fell_back)
+        self.assertLessEqual(float(copy.max()), 1.0001)
+        self.assert_smooth(copy)
+
+    def test_a_drop_to_silent_that_never_lands_gives_up_without_a_burst(self):
+        app = FakeApp(never=(af.ENGINE_DUCK,), stop_after=120)
+        engine, copy = self.run_loop(app, mix=lambda c: HOME if c < 10 else AWAY)
+        self.assertTrue(engine.fell_back)
+        self.assertLessEqual(float(copy.max()), 1.0001)            # never boosted
+        self.assertLess(app.captured, 120 * CHUNK)                 # it finished by itself
+        self.assertEqual(app.vol.levels, [1.0, 1.0])               # the app is back
+
+    def test_dropped_back_on_its_own_screen_the_app_steps_back_up(self):
+        app = FakeApp(stop_after=200)
+        engine, copy = self.run_loop(app, mix=lambda c: AWAY if 10 <= c < 40 else HOME, hand_back_at=45)
+        self.assertEqual(app.asked[:16], list(af.ENGINE_LEVELS) + list(reversed(af.ENGINE_RAMP)) + [1.0])
+        self.assertLess(app.captured, 100 * CHUNK)                 # it finished by itself
+        self.assertEqual(app.vol.levels, [1.0, 1.0])
+        self.assert_smooth(copy)
+        self.assertLess(abs(float(copy[-1])), 0.001)               # ours faded out
+
+    def test_after_a_move_the_app_back_at_full_ends_ours_at_once(self):
+        def reopened(a):
+            if a.captured == 30 * CHUNK:
+                a.engine.watch_until = time.monotonic() + 10       # dropped on the other screen's speakers...
+            if a.captured == 32 * CHUNK:
+                a.steps += [(a.captured, 1.0, 0), (a.captured, 1.0, 1)]   # ...where it reopens at full by itself
+        app = FakeApp(stop_after=200, on_chunk=reopened)
+        engine, copy = self.run_loop(app, mix=lambda c: HOME if c < 10 else AWAY, hand_back_at=34)
+        self.assertTrue(engine.stats.get("back_at_full"))
+        self.assertLess(app.captured, 40 * CHUNK)                  # ours stopped straight away
+        self.assertLessEqual(float(copy.max()), 1.0001)
+
+    def test_left_right_leans_the_apps_own_sound_without_losing_a_side(self):
+        app = FakeApp(stop_after=40)
+        engine, copy = self.run_loop(app, mix=lambda c: {SPEAKERS: (-1.0, 1.0), BENQ_SPK: (0.0, 0.0)})
+        self.assertEqual(app.pairs()[:4], [(1.0, 0.875), (1.0, 0.75), (1.0, 0.625), (1.0, 0.5)])   # small steps
+        self.assertEqual(len(app.pairs()), 4)                      # then holds: the far side at half, not off
+        self.assertEqual(float(af.np.abs(copy).max()), 0.0)        # all the app's own sound
+
+    def test_both_sides_go_silent_together(self):
+        app = FakeApp(stop_after=60)
+        lean_then_away = lambda c: ({SPEAKERS: (-1.0, 1.0), BENQ_SPK: (0.0, 0.0)} if c < 10
+                                    else {SPEAKERS: (-1.0, 0.0), BENQ_SPK: (0.0, 1.0)})
+        engine, copy = self.run_loop(app, mix=lean_then_away)
+        duck = af.ENGINE_DUCK
+        self.assertIn((duck, duck), app.pairs())
+        self.assertFalse([p for p in app.pairs() if duck in p and p != (duck, duck)])
+        self.assertLessEqual(float(copy.max()), 1.0001)            # each side's level undone: no burst
+        self.assert_smooth(copy)
+
+    def test_full_volume_after_taking_over_is_never_boosted_and_gives_up(self):
+        def back_up(a):
+            if a.captured == 30 * CHUNK:
+                a.steps += [(a.captured, 1.0, 0), (a.captured, 1.0, 1)]   # the app's level came back by itself
+        app = FakeApp(stop_after=120, on_chunk=back_up)
+        engine, copy = self.run_loop(app, mix=lambda c: HOME if c < 10 else AWAY)
+        self.assertTrue(engine.fell_back)
+        self.assertGreater(engine.stats["skipped"], 0)
+        self.assertLessEqual(float(copy.max()), 1.0001)
+
+
+class StubbornVol(FakeVol):
+    """A level that doesn't take (the app or Windows refuses it)."""
+
+    def SetChannelVolume(self, i, level, _context):
+        self.log.append(("refused", self.dev, i, level))
+
+
+class EngineSessions(unittest.TestCase):
+    """Every sound stream an app has gets turned down, and back, without touching your own changes."""
+
+    def setUp(self):
+        self.log, self.found, self.saved = [], {}, []
+        patcher = mock.patch.object(af, "app_channels", lambda pid: {d: dict(s) for d, s in self.found.items()})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.engine = af.SlideEngine(7, {SPEAKERS: [1.0, 1.0]}, {SPEAKERS: 0.0},
+                                     remember=lambda d, lv: self.saved.append((d, lv)) or True)
+        self.engine.share = (af.ENGINE_DUCK, af.ENGINE_DUCK)   # mid-slide: the app is down
+
+    def stream(self, dev=SPEAKERS, levels=(1.0, 1.0), kind=FakeVol):
+        return kind(dev, self.log, levels)
+
+    def test_every_stream_on_a_speaker_is_turned_down_and_put_back(self):
+        a, b = self.stream(), self.stream()
+        self.found = {SPEAKERS: {"a": a, "b": b}}
+        self.assertTrue(self.engine._find_sessions())
+        self.assertEqual((a.levels, b.levels), ([af.ENGINE_DUCK] * 2, [af.ENGINE_DUCK] * 2))
+        self.engine._restore_all()
+        self.assertEqual((a.levels, b.levels), ([1.0, 1.0], [1.0, 1.0]))
+        self.assertEqual(self.engine.restored, {SPEAKERS})
+
+    def test_a_reopened_stream_is_turned_down_and_put_back_too(self):
+        self.found = {SPEAKERS: {"a": self.stream()}}
+        self.engine._find_sessions()
+        new = self.stream()                                          # the app reopened its stream
+        carried = self.stream(levels=[af.ENGINE_DUCK] * 2)          # or Windows kept our level for it
+        self.found = {SPEAKERS: {"b": new, "c": carried}}           # the old one is gone
+        self.assertTrue(self.engine._find_sessions())
+        self.assertEqual(new.levels, [af.ENGINE_DUCK] * 2)
+        self.engine._restore_all()
+        self.assertEqual((new.levels, carried.levels), ([1.0, 1.0], [1.0, 1.0]))
+
+    def test_levels_you_change_are_left_alone(self):
+        a, b, other = self.stream(), self.stream(), self.stream(levels=(0.4, 0.4))
+        self.found = {SPEAKERS: {"a": a, "b": b, "other": other}}
+        self.engine._find_sessions()
+        self.assertEqual(other.levels, [0.4, 0.4])                  # set differently before: not ours
+        a.levels = [0.7, 0.7]                                       # you changed it mid-slide
+        self.engine._restore_all()
+        self.assertEqual((a.levels, b.levels, other.levels), ([0.7, 0.7], [1.0, 1.0], [0.4, 0.4]))
+
+    def test_a_level_that_wont_stay_down_means_no_takeover(self):
+        self.found = {SPEAKERS: {"a": self.stream(kind=StubbornVol)}}
+        self.assertFalse(self.engine._find_sessions())
+
+    def test_a_new_speaker_is_only_turned_down_once_its_levels_are_saved(self):
+        self.engine.remember = lambda d, lv: False                  # the save failed
+        buds = self.stream(BUDS)
+        self.found = {BUDS: {"a": buds}}
+        self.assertFalse(self.engine._find_sessions())
+        self.assertEqual(buds.levels, [1.0, 1.0])
+        self.assertNotIn(BUDS, self.engine.tracked)
+
+    def test_partial_channel_failure_is_restored(self) -> None:
+        class PartialFailure(FakeVol):
+            def SetChannelVolume(self, i, level, context):
+                if i == 1 and level < 0.01:
+                    raise OSError("second channel failed")
+                super().SetChannelVolume(i, level, context)
+
+        stream = self.stream(kind=PartialFailure)
+        self.found = {SPEAKERS: {"a": stream}}
+        self.assertFalse(self.engine._find_sessions())
+        self.engine._restore_all()
+        self.assertEqual(stream.levels, [1.0, 1.0])
+
+    def test_refused_restore_keeps_recovery_record(self) -> None:
+        stream = self.stream(kind=StubbornVol, levels=[af.ENGINE_DUCK] * 2)
+        self.found = {SPEAKERS: {"a": stream}}
+        self.engine._find_sessions()
+        self.engine._restore_all()
+        self.assertNotIn(SPEAKERS, self.engine.restored)
+
+    def test_new_stream_with_different_levels_requires_fallback(self) -> None:
+        self.found = {SPEAKERS: {"a": self.stream()}}
+        self.assertTrue(self.engine._find_sessions())
+        other = self.stream(levels=[0.4, 0.4])
+        self.found[SPEAKERS]["b"] = other
+        self.assertFalse(self.engine._find_sessions())
+        self.assertEqual(other.levels, [0.4, 0.4])
+
+    def test_user_change_to_tracked_stream_requires_fallback(self) -> None:
+        stream = self.stream()
+        self.found = {SPEAKERS: {"a": stream}}
+        self.assertTrue(self.engine._find_sessions())
+        stream.levels = [0.6, 0.6]
+        self.assertFalse(self.engine._find_sessions())
+        self.engine._restore_all()
+        self.assertEqual(stream.levels, [0.6, 0.6])
+
+    def test_stop_during_session_discovery_changes_nothing(self) -> None:
+        stream = self.stream()
+
+        def found(pid):
+            self.engine.stop()
+            return {SPEAKERS: {"a": stream}}
+
+        with mock.patch.object(af, "app_channels", found):
+            self.assertFalse(self.engine._find_sessions())
+        self.assertEqual(stream.levels, [1.0, 1.0])
+
+    def test_stopped_while_starting_changes_nothing(self):
+        a = self.stream()
+        self.found = {SPEAKERS: {"a": a}}
+        engine = self.engine
+
+        def capture(pid):
+            engine.stop()                                           # Pause while Windows starts the capture
+            return mock.Mock()
+
+        with mock.patch.object(af, "_Capture", capture), \
+                mock.patch.object(af, "_Playback", lambda dev, depth: mock.Mock(dropouts=0, filled=0, trimmed=0, peak=0.0)), \
+                mock.patch.object(af, "_pro_audio_priority", lambda: None):
+            engine.start()
+            self.assertTrue(engine.done.wait(2))
+        self.assertEqual(self.log, [])                              # never turned down
+        self.assertEqual(engine.restored, {SPEAKERS})              # so nothing is left to put back
+
+    def test_capture_not_ready_never_reduces_the_original(self) -> None:
+        stream = self.stream()
+        self.found = {SPEAKERS: {"a": stream}}
+        elapsed = [0.0]
+        cap = mock.Mock(read=lambda: [])
+        cap.wait = lambda ms: elapsed.__setitem__(0, elapsed[0] + ms / 1000)
+        out = mock.Mock(dropouts=0, filled=0, trimmed=0, peak=0.0)
+        with mock.patch.object(af, "_Capture", return_value=cap), \
+                mock.patch.object(af, "_Playback", return_value=out), \
+                mock.patch.object(af, "_pro_audio_priority"), \
+                mock.patch.object(af.time, "monotonic", lambda: elapsed[0]):
+            self.engine._run()
+        self.assertEqual(self.log, [])
+        self.assertTrue(self.engine.fell_back)
+        self.assertTrue(self.engine.done.is_set())
+
+
+class PlaybackQueue(unittest.TestCase):
+    """A speaker's queue keeps a steady delay, without touching silence queued on purpose."""
+
+    def playback(self, padding):
+        p = object.__new__(af._Playback)
+        p.client = mock.Mock(GetCurrentPadding=lambda: padding)
+        p.depth, p.pending, p.filled, p.trimmed = 1440, af.np.zeros((0, 2), af.np.float32), 0, 0
+        return p
+
+    def test_timed_silence_is_never_trimmed(self):
+        p = self.playback(1440)
+        p.push(af.np.zeros((24000, 2), af.np.float32))      # half a second before a line-up click
+        p.steady(False)
+        self.assertEqual(len(p.pending), 24000)
+
+    def test_while_playing_a_queue_that_ran_long_is_trimmed_back(self):
+        p = self.playback(1440)
+        p.push(af.np.ones((4000, 2), af.np.float32))
+        p.steady(True)
+        self.assertEqual(p.queued(), 1440)
+        self.assertEqual(p.trimmed, 1)
+
+    def test_trimming_crossfades_instead_of_jumping_between_samples(self) -> None:
+        p = self.playback(0)
+        sound = af.np.full((4000, 2), 0.5, af.np.float32)
+        sound[2560:] = -0.5
+        p.push(sound)
+        p.steady(True)
+        self.assertEqual(p.queued(), p.depth)
+        self.assertEqual(float(p.pending[0, 0]), 0.5)
+        self.assertEqual(float(p.pending[-1, 0]), -0.5)
+        self.assertLess(float(af.np.abs(af.np.diff(p.pending[:, 0])).max()), 0.003)
+
+    def test_before_playing_it_is_kept_full(self):
+        p = self.playback(400)
+        p.steady(False)
+        self.assertEqual(p.queued(), 1440)
+        self.assertEqual(p.filled, 0)                       # silence before our sound isn't a gap
+
+
+class PlaybackHoldsBack(unittest.TestCase):
+    """A speaker gets 15 ms at a time; the rest is held so it can still be faded."""
+
+    def playback(self, padding):
+        p = object.__new__(af._Playback)
+        self.buf = (af.ctypes.c_ubyte * (48000 * 8))()
+        p.client = mock.Mock(GetCurrentPadding=lambda: padding)
+        p.out = mock.Mock(GetBuffer=lambda n: af.ctypes.cast(self.buf, af.ctypes.POINTER(af.ctypes.c_ubyte)))
+        p.size, p.depth, p.started = 48000, af.ENGINE_QUEUE, True
+        p.pending, p.after_gap, p.peak = af.np.zeros((0, 2), af.np.float32), False, 0.0
+        p.dropouts = p.filled = p.trimmed = 0
+        return p
+
+    def test_only_15_ms_goes_to_the_speaker(self):
+        p = self.playback(padding=240)
+        p.push_sound(af.np.ones((2000, 2), af.np.float32) * 0.5)
+        p.pump(True)
+        p.out.ReleaseBuffer.assert_called_once_with(af.ENGINE_WRITE_AHEAD - 240, 0)
+        self.assertEqual(len(p.pending), 2000 - (af.ENGINE_WRITE_AHEAD - 240))
+
+    def test_a_stall_fades_out_and_the_sound_after_it_fades_in(self):
+        p = self.playback(padding=0)
+        p.push_sound(af.np.ones((200, 2), af.np.float32) * 0.5)   # far below depth: the app went quiet
+        p.steady(True)
+        self.assertEqual((p.filled, p.after_gap), (1, True))
+        self.assertAlmostEqual(float(p.pending[199, 0]), 0.0, places=3)   # what was left fades out
+        p.pending = af.np.zeros((0, 2), af.np.float32)
+        p.push_sound(af.np.ones((960, 2), af.np.float32) * 0.5)
+        self.assertEqual(float(p.pending[0, 0]), 0.0)                      # and the next sound fades in
+        self.assertEqual(float(p.pending[-1, 0]), 0.5)
+
+
+class FakeEngine:
+    """Stands in for SlideEngine in Router tests: records what the router asks of it."""
+    made = []
+
+    def __init__(self, pid, levels, delays, home=None, remember=None):
+        self.pid, self.levels, self.delays, self.remember, self.home = pid, levels, delays, remember, home
+        self.mix, self.restored, self.watch_until, self.fell_back = {}, set(), 0.0, None
+        self.stats = {"took_over_ms": 30.0, "dropouts": 0, "gaps_filled": 0, "trimmed": 0, "skipped": 0,
+                      "loudest": {}}
+        self.done = threading.Event()
+        self.calls = []
+        FakeEngine.made.append(self)
+
+    def start(self):
+        self.calls.append("start")
+
+    def hand_back(self):
+        self.calls.append("hand_back")
+
+    def stop(self):
+        self.calls.append("stop")
+        self.restored = set(self.levels)
+        self.done.set()
+
+
+class SlideSound(RouterTest):
+    """Dragging a playing window with "Slide sound while dragging" on: the router's side."""
+    HWND = 4242
+
+    def setUp(self):
+        super().setUp()
+        r = self.r
+        FakeEngine.made = []
+        self.order = []
+        r.policy = FakePolicy()
+        r.policy.calls = self.order
+        self.vols = {SPEAKERS: FakeVol(SPEAKERS, self.order), BENQ_SPK: FakeVol(BENQ_SPK, self.order)}
+        self.active = {SPEAKERS}
+        self.rect = window_centred(960)
+        self.clock = [1000.0]
+        self.saved, self.saves_work = [], True
+        r.cfg["slide_sound"] = True
+        r.window_of = {7: self.HWND}
+        r.chains[7] = [(7, "Spotify.exe")]
+        for name, value in [
+            ("list_sessions", lambda flow=af.E_RENDER: {7: {"endpoints": set(self.vols), "active": set(self.active),
+                                                            "sessions": []}}),
+            ("app_channels", lambda pid: {d: {"stream": v} for d, v in self.vols.items()}),
+            ("process_name", lambda pid: "Spotify.exe"),
+            ("physical_rects", lambda hwnd: (self.rect, {r"\\.\DISPLAY1": LAPTOP_RECT, r"\\.\DISPLAY2": BENQ_RECT})),
+            ("SlideEngine", FakeEngine),
+            ("ENGINE_SUPPORTED", True),
+            ("save_state", lambda st: self.saved.append((dict(st.get("slide_journal", {})),
+                                                         list(FakeEngine.made))) or self.saves_work),
+        ]:
+            patcher = mock.patch.object(af, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(af.time, "monotonic", lambda: self.clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def grab(self):
+        self.r.drag_hwnd, self.r.dragging, self.r.drag_started = self.HWND, True, self.clock[0]
+
+    def step(self, seconds=af.SLIDE_FRAME_SECONDS):
+        self.clock[0] += seconds
+        return self.r._slide_step()
+
+    def engine(self):
+        return FakeEngine.made[-1]
+
+    def test_off_by_default(self):
+        self.r.cfg = dict(af.DEFAULT_CONFIG, monitors=self.r.cfg["monitors"])
+        self.grab()
+        self.assertFalse(self.step())
+        self.assertEqual(FakeEngine.made, [])
+
+    def test_levels_are_written_down_before_the_engine_starts(self):
+        self.grab()
+        self.assertTrue(self.step())
+        journal, engines_then = self.saved[0]
+        self.assertEqual(engines_then, [])                           # written before the engine existed
+        self.assertEqual(journal, {f"spotify.exe|{SPEAKERS}": [1.0, 1.0], f"spotify.exe|{BENQ_SPK}": [1.0, 1.0]})
+        self.assertEqual(self.engine().calls, ["start"])
+        self.assertEqual(self.engine().home, SPEAKERS)                # the app keeps its own speakers...
+        self.assertEqual(self.engine().delays, {BENQ_SPK: 0.0})      # ...ours plays on the other screen's
+
+    def test_ours_is_never_held_back_to_match_the_apps_own_speakers(self):
+        self.r.cfg["speaker_latency_ms"] = {SPEAKERS: 59.0, BENQ_SPK: 21.0}
+        self.grab()
+        self.step()
+        self.assertEqual(self.engine().delays, {BENQ_SPK: 0.0})     # it's already behind the app's own
+
+    def test_the_mix_follows_the_window_smoothly(self):
+        self.grab()
+        self.step()
+        gains = []
+        for share in [i / 30 for i in range(31)]:                    # across onto the BenQ
+            self.rect = window_at(share)
+            self.step()
+            gains.append(self.engine().mix[BENQ_SPK][1])
+        self.assertEqual(gains, sorted(gains))                       # the BenQ only ever gets louder
+        self.assertLess(max(b - a for a, b in zip(gains, gains[1:])), 0.25)
+
+    def test_drop_on_the_other_screen_moves_the_app_then_hands_back(self):
+        self.grab()
+        self.step()
+        self.rect = window_at(0.9)
+        self.step()
+        self.r.dragging = False
+        self.assertTrue(self.step())
+        self.assertEqual([c for c in self.order if c[0] == "set"], [("set", 7, BENQ_SPK, af.E_RENDER)])
+        self.assertEqual((self.r.routed[7][0], self.r.pinned[7]), (BENQ_SPK, BENQ_SPK))
+        self.assertGreater(self.engine().watch_until, self.clock[0])  # turns it down on the BenQ straight away
+        self.step(af.ENGINE_HANDBACK_SECONDS / 2)
+        self.assertNotIn("hand_back", self.engine().calls)           # still easing to even there
+        self.step(af.ENGINE_HANDBACK_SECONDS)
+        self.assertIn("hand_back", self.engine().calls)
+        mix = self.engine().mix
+        self.assertAlmostEqual(mix[BENQ_SPK][1], 1.0, places=2)
+        self.assertAlmostEqual(mix[BENQ_SPK][0], 0.0, places=2)
+        self.engine().restored = {SPEAKERS, BENQ_SPK}
+        self.engine().done.set()
+        self.assertFalse(self.step())                                # finished: the usual check runs again
+        self.assertIsNone(self.r.slide)
+        self.assertEqual(self.r.state["slide_journal"], {})
+
+    def test_drop_on_the_same_screen_does_not_move_the_app(self):
+        self.grab()
+        self.step()
+        self.r.dragging = False
+        self.step()
+        self.assertNotIn("set", [c[0] for c in self.order])
+
+    def test_pause_mid_drag_stops_the_engine_and_forgets_what_it_put_back(self):
+        self.grab()
+        self.step()
+        self.r._reset_all_apps()
+        self.assertIn("stop", self.engine().calls)
+        self.assertIsNone(self.r.slide)
+        self.assertEqual(self.r.state["slide_journal"], {})
+
+    def test_what_the_engine_could_not_put_back_is_put_back_later(self):
+        self.grab()
+        self.step()
+        self.engine().restored = set()                              # e.g. the app closed mid-drag
+        self.engine().done.set()
+        self.step()
+        self.r.dragging = False
+        self.step()
+        self.assertTrue(self.r.state["slide_journal"])
+        self.vols[SPEAKERS].levels = [af.ENGINE_DUCK] * 2           # it's back, still turned down
+        self.r._restore_slide_journal(force=True)
+        self.assertEqual(self.vols[SPEAKERS].levels, [1.0, 1.0])
+        self.assertEqual(self.r.state["slide_journal"], {})
+
+    def test_no_slide_if_its_levels_cannot_be_saved(self):
+        self.saves_work = False
+        self.grab()
+        self.step()
+        self.assertEqual(FakeEngine.made, [])
+        self.assertEqual(self.r.state["slide_journal"], {})        # nothing claimed that isn't on disk
+        self.assertEqual(self.order, [])                            # and no level touched
+
+    def test_an_engine_still_stopping_is_kept_until_it_has_finished(self):
+        self.grab()
+        self.step()
+        engine = self.engine()
+        engine.stop = lambda: engine.calls.append("stop")          # still starting: it doesn't finish yet
+        self.r._slide_end()                                         # e.g. Pause (waits 1 s for it)
+        self.assertIsNone(self.r.slide)
+        self.assertIs(self.r.slide_stopping[0], engine)
+        self.vols[SPEAKERS].levels = [af.ENGINE_DUCK] * 2           # it's mid-way through its changes
+        self.r._restore_slide_journal(force=True)
+        self.assertEqual(self.vols[SPEAKERS].levels, [af.ENGINE_DUCK] * 2)   # not fought over meanwhile
+        self.assertTrue(self.r.state["slide_journal"])              # and its notes are kept
+        self.grab()
+        self.assertFalse(self.step())                               # no second engine on the same app
+        self.assertEqual(len(FakeEngine.made), 1)
+        self.vols[SPEAKERS].levels = [1.0, 1.0]                     # it put everything back, then finished
+        engine.restored = {SPEAKERS, BENQ_SPK}
+        engine.done.set()
+        self.r._restore_slide_journal(force=True)
+        self.assertIsNone(self.r.slide_stopping)
+        self.assertEqual(self.r.state["slide_journal"], {})
+
+    def test_after_the_engine_gives_up_the_drag_switches_on_drop_as_usual(self):
+        self.grab()
+        self.step()
+        engine = self.engine()
+        engine.fell_back, engine.restored = "couldn't tell that the app went down", {SPEAKERS, BENQ_SPK}
+        engine.done.set()
+        self.assertFalse(self.step())
+        self.assertFalse(self.step())
+        self.assertEqual(len(FakeEngine.made), 1)                   # not restarted over and over
+        self.r.dragging = False
+        self.assertFalse(self.step())
+        self.assertIsNone(self.r.slide)                             # the usual check takes the drop
+
+    def test_journal_never_overwrites_levels_you_changed(self):
+        self.r.state["slide_journal"] = {f"spotify.exe|{SPEAKERS}": [1.0, 1.0]}
+        self.vols[SPEAKERS].levels = [0.8, 0.8]
+        self.r._restore_slide_journal(force=True)
+        self.assertEqual(self.vols[SPEAKERS].levels, [0.8, 0.8])
+        self.assertEqual(self.r.state["slide_journal"], {})
+
+    def test_journal_restores_a_partially_changed_pair(self) -> None:
+        self.r.state["slide_journal"] = {f"spotify.exe|{SPEAKERS}": [1.0, 1.0]}
+        self.vols[SPEAKERS].levels = [af.ENGINE_DUCK, 1.0]
+        self.r._restore_slide_journal(force=True)
+        self.assertEqual(self.vols[SPEAKERS].levels, [1.0, 1.0])
+        self.assertEqual(self.r.state["slide_journal"], {})
+
+    def test_an_app_that_is_not_running_keeps_its_entry_until_it_plays(self):
+        self.r.state["slide_journal"] = {f"game.exe|{SPEAKERS}": [1.0, 1.0]}
+        self.r._restore_slide_journal(force=True)
+        self.assertIn(f"game.exe|{SPEAKERS}", self.r.state["slide_journal"])
+
+    def test_your_own_balance_is_left_alone(self):
+        self.vols[SPEAKERS].levels = [1.0, 0.6]
+        self.grab()
+        self.assertFalse(self.step())
+        self.assertEqual(FakeEngine.made, [])
+
+    def test_a_silent_window_is_left_alone(self):
+        self.active = set()
+        self.grab()
+        self.assertFalse(self.step())
+        self.r.dragging = False
+        self.assertFalse(self.step())
+        self.assertIsNone(self.r.slide)
+        self.assertEqual(FakeEngine.made, [])
+
+    def test_windows_10_has_no_engine(self):
+        with mock.patch.object(af, "ENGINE_SUPPORTED", False):
+            self.grab()
+            self.assertFalse(self.step())
+        self.assertEqual(FakeEngine.made, [])
 
 
 if __name__ == "__main__":
