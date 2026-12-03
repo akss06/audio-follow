@@ -52,11 +52,10 @@ Hover over the icon to see what each screen is using.
 
 **Plugged in a new monitor?** Audio Follow matches it with its speakers by itself and tells you.
 
-**Bluetooth headphones**: the first time new headphones connect, the screen you're in switches to
-them (Audio Follow tells you). After that, each screen keeps what you pick under **Speakers**: if
-the headphones disconnect, that screen goes back to its usual speakers, and returns to the
-headphones when they reconnect. A screen you've set to its speakers stays on them when the
-headphones connect, e.g. so a game doesn't end up in your earbuds while they're on a phone call.
+**Bluetooth headphones**: when headphones connect, every screen switches to them, as Windows itself
+would (Audio Follow tells you the first time). To keep a screen on other speakers, pick them under
+that screen's **Speakers**: that holds until the headphones next connect. When the headphones
+disconnect, each screen goes back to its usual speakers.
 While an app uses a Bluetooth headset's mic (a call), the headset sounds like a phone call: that's
 Bluetooth, not Audio Follow. To keep full quality, set that screen's **Microphone** to your
 laptop's mic.

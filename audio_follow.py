@@ -910,6 +910,7 @@ class Router:
         self.expected_default = None    # the default output as we last set or saw it
         self.connected_at = {}          # output id -> when it (re)connected
         self.devices_listed = False     # True after the first device scan since start
+        self.new_headphones = []        # Bluetooth outputs that just connected (see _headphones_connected)
         self.last_fg = None
         self.last_app_window = None     # the app window you were last in (not the taskbar/flyouts)
 
@@ -1179,44 +1180,43 @@ class Router:
             self.default_output = default_device_id(E_RENDER)
             # Speakers already there when we start didn't just connect, so a sound-menu pick in the
             # first seconds after a start counts as yours.
-            since = now if self.devices_listed else float("-inf")
+            first = not self.devices_listed
+            since = float("-inf") if first else now
             self.devices_listed = True
+            if not first or self.first_run:   # headphones there at a start didn't just connect,
+                # except on a brand-new install, where they should be used straight away
+                self.new_headphones += [d for d in self.outputs if d["bluetooth"] and d["id"] in appeared]
             self.dev_refresh = now
             for d in self.outputs:
                 self.connected_at.setdefault(d["id"], since)
             for dev_id in [i for i in self.connected_at if i not in {d["id"] for d in self.outputs}]:
                 del self.connected_at[dev_id]   # disconnected: reconnecting counts as just connected
-            self._new_headphones()
             self._adopt_default_pick(now)
 
-    def _new_headphones(self):
+    def _headphones_connected(self):
         """
-        The first time new Bluetooth headphones connect, the screen you're in switches to them, as
-        Windows would. After that the screen's speaker pick decides (so reconnecting earbuds in the
-        middle of a phone call doesn't pull a game into them).
+        Bluetooth headphones that just connected: every screen plays on them, as Windows itself
+        would. A screen's Speakers pick changes that until they next connect; while they're
+        disconnected each screen uses its usual speakers.
         """
-        bt = [d for d in self.outputs if d["bluetooth"]]
-        known = self.state.get("known_headphones")
-        if known is None:
-            # First run of this version. Headphones already connected count as known for someone
-            # updating (nothing changes by surprise), but not for a brand-new install.
+        if not self.screens:
+            return   # just after a start: wait until the screens are known
+        ids = {d["id"] for d in self.outputs}
+        for d in [d for d in self.new_headphones if d["id"] in ids]:
+            for key, _title in self.screens:
+                self.choose(key, "output", d["id"])
+            log.info("%s connected: every screen now plays on them", d["name"])
             with _state_lock:
-                known = self.state["known_headphones"] = [] if self.first_run else [d["id"] for d in bt]
-                save_state(self.state)
-        key = self._active_screen()
-        title = dict(self.screens).get(key)
-        for d in bt:
-            if d["id"] in known or not title:
-                continue
-            with _state_lock:
-                known.append(d["id"])
-                save_state(self.state)
-            self.choose(key, "output", d["id"])
-            name = friendly_name(d, self.monitor_names)
-            log.info("New headphones %s: %s now plays on them", d["name"], title)
-            self.notify(f"{name} connected, so {title} now plays on them. To change it, right-click the "
-                        f"speaker icon by the clock and pick {title} → Speakers.")
-            break   # one at a time; another new pair is handled on the next check
+                known = self.state.setdefault("known_headphones", [])
+                first_time = d["id"] not in known
+                if first_time:
+                    known.append(d["id"])
+                    save_state(self.state)
+            if first_time:   # Windows shows its own "connected" popup, so only explain it once
+                name = friendly_name(d, self.monitor_names)
+                self.notify(f"{name} connected, so every screen now plays on them. To change a screen, "
+                            f"right-click the speaker icon by the clock and pick its Speakers.")
+        self.new_headphones = []
 
     def _adopt_default_pick(self, now):
         """
@@ -1447,9 +1447,10 @@ class Router:
     def tick(self):
         if self.dragging and time.monotonic() - self.drag_started < MAX_DRAG_SECONDS:
             return  # wait until the window is dropped
-        self._note_foreground(win32gui.GetForegroundWindow())   # new headphones go to the screen you're in
+        self._note_foreground(win32gui.GetForegroundWindow())   # a sound-menu pick goes to the screen you're in
         self._refresh_devices()    # first: pairing a new screen needs the current speakers
         self._refresh_monitors()
+        self._headphones_connected()
         self._update_targets()
         self._follow_default()
         # The menu lists every speaker and mic, so a device (dis)connecting rebuilds it too, even

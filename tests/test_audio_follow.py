@@ -406,40 +406,61 @@ class DuplicateMode(RouterTest):
 
 
 class NewHeadphones(RouterTest):
+    """Bluetooth headphones that connect: every screen plays on them, as Windows itself would do."""
+    NO_BUDS = [d for d in OUTPUTS if d["id"] != BUDS]
+
     def setUp(self):
         super().setUp()
-        self.r._active_screen = lambda: LAPTOP
+        self.r.outputs, self.r.inputs = [], []                  # as at a start, before the first scan
 
-    def test_updating_counts_connected_headphones_as_known(self):
-        self.r._new_headphones()
-        self.assertEqual(self.r.state["known_headphones"], [BUDS])
-        self.assertNotIn(LAPTOP, self.r.state["screens"])
-        self.assertEqual(self.notes, [])
-
-    def test_new_headphones_are_used_by_the_screen_you_are_in_the_first_time_only(self):
-        self.r.state["known_headphones"] = []
-        self.r._new_headphones()
+    def scan(self, outputs):
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(outputs) if flow == af.E_RENDER else list(INPUTS)), \
+                mock.patch.object(af, "default_device_id", lambda flow: None):
+            self.r.dev_refresh = 0.0
+            self.r._refresh_devices()
+        self.r._headphones_connected()
         self.refresh()
-        self.assertEqual(self.target(LAPTOP)[0], BUDS)
+
+    def test_every_screen_switches_to_headphones_that_connect(self):
+        self.scan(self.NO_BUDS)                                 # Audio Follow starts
+        self.scan(OUTPUTS)                                      # the earbuds connect
+        self.assertEqual((self.target(LAPTOP)[0], self.target(BENQ)[0]), (BUDS, BUDS))
+        self.assertEqual(len(self.notes), 1)
+
+    def test_a_screen_you_change_keeps_it_until_they_next_connect(self):
+        self.scan(self.NO_BUDS)
+        self.scan(OUTPUTS)
+        self.r.choose(BENQ, "output", BENQ_SPK)                 # you put the monitor back on its speakers
+        self.scan(OUTPUTS)                                      # still connected: nothing changes
         self.assertEqual(self.target(BENQ)[0], BENQ_SPK)
-        self.assertEqual(len(self.notes), 1)
-        self.r.choose(LAPTOP, "output", SPEAKERS)               # you switch back
-        self.r._new_headphones()                                # e.g. they reconnect
-        self.refresh()
+        self.scan(self.NO_BUDS)                                 # they disconnect
         self.assertEqual(self.target(LAPTOP)[0], SPEAKERS)
-        self.assertEqual(len(self.notes), 1)
+        self.scan(OUTPUTS)                                      # and connect again
+        self.assertEqual((self.target(LAPTOP)[0], self.target(BENQ)[0]), (BUDS, BUDS))
+        self.assertEqual(len(self.notes), 1)                    # explained the first time only
+
+    def test_headphones_already_connected_at_start_change_nothing(self):
+        self.scan(OUTPUTS)
+        self.assertEqual((self.target(LAPTOP)[0], self.target(BENQ)[0]), (SPEAKERS, BENQ_SPK))
+        self.assertEqual(self.notes, [])
 
     def test_brand_new_install_uses_headphones_already_connected(self):
         self.r.first_run = True
-        self.r._new_headphones()
+        self.scan(OUTPUTS)
+        self.assertEqual((self.target(LAPTOP)[0], self.target(BENQ)[0]), (BUDS, BUDS))
+
+    def test_waits_until_the_screens_are_known(self):
+        self.scan(self.NO_BUDS)
+        screens, self.r.screens = self.r.screens, []
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS) if flow == af.E_RENDER else list(INPUTS)), \
+                mock.patch.object(af, "default_device_id", lambda flow: None):
+            self.r.dev_refresh = 0.0
+            self.r._refresh_devices()
+        self.r._headphones_connected()
+        self.r.screens = screens
+        self.r._headphones_connected()
         self.refresh()
         self.assertEqual(self.target(LAPTOP)[0], BUDS)
-
-    def test_waits_until_you_are_in_a_screen(self):
-        self.r.state["known_headphones"] = []
-        self.r._active_screen = lambda: None
-        self.r._new_headphones()
-        self.assertEqual(self.r.state["known_headphones"], [])
 
 
 class FakePolicy:
