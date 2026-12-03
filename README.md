@@ -63,6 +63,16 @@ laptop's mic.
 **Duplicating your screen** (Win+P → Duplicate): both screens count as one, with their own
 speaker choice that's remembered separately.
 
+**Slide sound while dragging** (Windows 11, under **More**, off by default): drag a playing window
+to the other screen and its sound moves across the speakers with it, instead of jumping on drop.
+The app keeps playing on its own screen's speakers while Audio Follow plays it on the other
+screen's. Dragging it around one screen changes nothing. Two extras appear once it's on:
+
+- **Left/right follows the window**: while you drag, the sound leans toward the side of the
+  screen the window is on (the far speaker goes down to half, never off).
+- **Line up speakers**: plays a few clicks and times them with the laptop's mic, so both
+  screens' speakers play in step while a window is halfway across.
+
 ## Calling apps and games
 
 Apps with their own speaker setting only follow Audio Follow when that setting is on *Default*.
