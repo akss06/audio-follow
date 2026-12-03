@@ -909,6 +909,7 @@ class Router:
         self.default_failed = set()     # outputs Windows refused as default (warned once)
         self.expected_default = None    # the default output as we last set or saw it
         self.connected_at = {}          # output id -> when it (re)connected
+        self.devices_listed = False     # True after the first device scan since start
         self.last_fg = None
         self.last_app_window = None     # the app window you were last in (not the taskbar/flyouts)
 
@@ -1176,9 +1177,13 @@ class Router:
                     del self.routed[pid]
             self.default_mic = default_device_id(E_CAPTURE)
             self.default_output = default_device_id(E_RENDER)
+            # Speakers already there when we start didn't just connect, so a sound-menu pick in the
+            # first seconds after a start counts as yours.
+            since = now if self.devices_listed else float("-inf")
+            self.devices_listed = True
             self.dev_refresh = now
             for d in self.outputs:
-                self.connected_at.setdefault(d["id"], now)
+                self.connected_at.setdefault(d["id"], since)
             for dev_id in [i for i in self.connected_at if i not in {d["id"] for d in self.outputs}]:
                 del self.connected_at[dev_id]   # disconnected: reconnecting counts as just connected
             self._new_headphones()
@@ -1231,12 +1236,15 @@ class Router:
         ids = {d["id"] for d in self.outputs}
         if new not in ids or ours not in ids or now - self.connected_at.get(new, now) < JUST_CONNECTED_SECONDS:
             return
-        key = self._active_screen()
+        # Not in any window yet (e.g. just after a start): the screen you opened the sound menu on.
+        key = self._active_screen() or self._cursor_screen()
         title = dict(self.screens).get(key)
+        name = next(d["name"] for d in self.outputs if d["id"] == new)
         if title:
-            name = next(d["name"] for d in self.outputs if d["id"] == new)
             log.info("Picked %s in Windows' sound menu: %s now plays on it", name, title)
             self.choose(key, "output", new)
+        else:
+            log.info("%s became the default, but not on a known screen: left as it is", name)
 
     def _key_for_window(self, hwnd):
         # For a minimised window this uses where it'll restore to.
@@ -1382,6 +1390,13 @@ class Router:
         hwnd = self.last_app_window
         try:
             return self._key_for_window(hwnd) if hwnd and win32gui.IsWindow(hwnd) else None
+        except Exception:
+            return None
+
+    def _cursor_screen(self):
+        try:
+            hmon = win32api.MonitorFromPoint(win32api.GetCursorPos(), win32con.MONITOR_DEFAULTTONEAREST)
+            return self.device_to_key.get(win32api.GetMonitorInfo(hmon)["Device"])
         except Exception:
             return None
 

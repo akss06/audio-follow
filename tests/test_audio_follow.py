@@ -531,6 +531,34 @@ class DefaultFollowsYou(RouterTest):
         r._follow_default()
         self.assertEqual(self.defaults(), [])                   # not undone
 
+    def test_sound_menu_pick_seconds_after_start_counts(self):
+        # Speakers already plugged in when Audio Follow starts didn't just connect.
+        r = self.r
+        clock, default = [1000.0], [SPEAKERS]
+        with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(OUTPUTS) if flow == af.E_RENDER else list(INPUTS)), \
+                mock.patch.object(af, "default_device_id", lambda flow: default[0] if flow == af.E_RENDER else None), \
+                mock.patch.object(af.time, "monotonic", lambda: clock[0]):
+            r._refresh_devices()                                # Audio Follow starts
+            r._follow_default()
+            clock[0], default[0] = 1006.0, BUDS                 # 6 s later you pick the earbuds next to the slider
+            r.dev_refresh = 0.0
+            r._refresh_devices()
+        self.refresh()
+        self.assertEqual(self.target(LAPTOP)[0], BUDS)
+        r._follow_default()
+        self.assertEqual(self.defaults(), [])                   # not undone
+
+    def test_sound_menu_pick_before_you_click_any_window_goes_to_the_mouses_screen(self):
+        # Right after a start you may open the sound menu before clicking into any window.
+        r = self.r
+        self.screen = None
+        r._cursor_screen = lambda: BENQ
+        r.expected_default, r.default_output = SPEAKERS, BUDS
+        r.connected_at = {SPEAKERS: 0.0, BENQ_SPK: 0.0, BUDS: 0.0}
+        r._adopt_default_pick(100.0)
+        self.refresh()
+        self.assertEqual(self.target(BENQ)[0], BUDS)
+
     def test_windows_switching_to_a_just_connected_device_is_not_your_pick(self):
         r = self.r
         r.expected_default, r.default_output = SPEAKERS, BUDS
