@@ -1452,7 +1452,9 @@ class Router:
         self._refresh_monitors()
         self._update_targets()
         self._follow_default()
-        shown = (self.summary(), self.helper_status())
+        # The menu lists every speaker and mic, so a device (dis)connecting rebuilds it too, even
+        # when no screen's speakers change (e.g. headphones you've used before).
+        shown = (self.summary(), self.helper_status(), [d["id"] for d in self.outputs + self.inputs])
         if shown != self.last_summary:   # e.g. a speaker pick, or the browser helper (dis)connected
             self.last_summary = shown
             self.on_change()

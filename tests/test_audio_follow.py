@@ -762,6 +762,24 @@ class Forgetting(RouterTest):
         self.assertEqual((r.chains, r.pinned, r.routed_in, r.failures), ({}, {}, {}, {}))
 
 
+class MenuRebuild(RouterTest):
+    def test_menu_is_rebuilt_when_headphones_connect(self):
+        # Known headphones don't change any screen's speakers, but must still show up in the menu.
+        r = self.r
+        rebuilt = []
+        r.on_change = lambda: rebuilt.append(1)
+        r.outputs = [d for d in OUTPUTS if d["id"] != BUDS]
+        with mock.patch.object(af, "list_sessions", lambda flow=af.E_RENDER: {}), \
+                mock.patch.object(r, "_refresh_devices", lambda: None), \
+                mock.patch.object(r, "_refresh_monitors", lambda: None):
+            r.tick()
+            r.tick()
+            self.assertEqual(len(rebuilt), 1)
+            r.outputs = list(OUTPUTS)                           # the earbuds connect
+            r.tick()
+        self.assertEqual(len(rebuilt), 2)
+
+
 class Retries(RouterTest):
     """A switch that fails (often an app still starting) is tried again a few times."""
 
