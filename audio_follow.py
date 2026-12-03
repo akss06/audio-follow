@@ -83,7 +83,7 @@ LEGACY_CONFIG_PATH = os.path.join(BASE_DIR, "audio_follow_config.json")   # wher
 STATE_PATH = os.path.join(DATA_DIR, "audio_follow_state.json")
 LOG_PATH = os.path.join(DATA_DIR, "audio_follow.log")
 APP_NAME = "Audio Follow"
-__version__ = "1.2.2"   # bump for every GitHub release; release tags are "v" + this
+__version__ = "1.2.3"   # bump for every GitHub release; release tags are "v" + this
 
 # Update notice: the newest GitHub release, checked about once a day. Only this repo's own
 # release pages are ever opened, whatever the reply says.
