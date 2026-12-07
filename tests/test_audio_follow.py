@@ -332,6 +332,24 @@ class Settings(unittest.TestCase):
             with open(path, encoding="utf-8") as f:
                 self.assertEqual(json.load(f), {"a": 1})                   # the last good save survives
 
+    def test_settings_saves_take_turns(self):
+        # The tray and the router can save at the same moment, and share one temporary file.
+        saving, most = [], []
+
+        def slow_write(path, data):
+            saving.append(1)
+            most.append(len(saving))
+            time.sleep(0.05)
+            saving.pop()
+
+        with mock.patch.object(af, "_write_json", slow_write), mock.patch.object(af.os, "makedirs"):
+            threads = [threading.Thread(target=af.save_config, args=({},)) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(most, [1, 1, 1, 1])
+
     def test_damaged_state_file_is_ignored(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
@@ -346,6 +364,25 @@ class Settings(unittest.TestCase):
         self.assertEqual(af.friendly_name(OUTPUTS[1], ["benq gw2480"]), "BenQ GW2480 speakers")
         self.assertEqual(af.friendly_name(OUTPUTS[0], ["benq gw2480"]), "Speakers")
         self.assertEqual(af.friendly_name(INPUTS[1]), "Buds")
+
+
+class SettingsChanges(RouterTest):
+    def test_settings_dont_change_while_they_are_being_saved(self):
+        r = self.r
+        r.cfg["monitors"][BENQ]["id"] = "old id"                # replaced by Windows: found again by name
+        before = json.dumps(r.cfg)
+        changes = [lambda: r.set_slide(True), lambda: r.set_update_checks(False), lambda: r.paired_output(BENQ)]
+        threads = [threading.Thread(target=c) for c in changes]
+        with af._config_lock:                                   # a save is under way
+            for t in threads:
+                t.start()
+            time.sleep(0.1)
+            self.assertEqual(json.dumps(r.cfg), before)
+        for t in threads:
+            t.join(2)
+        self.assertTrue(r.cfg["slide_sound"])
+        self.assertFalse(r.cfg["check_for_updates"])
+        self.assertEqual(r.cfg["monitors"][BENQ]["id"], BENQ_SPK)
 
 
 class SelfHealing(RouterTest):
@@ -520,6 +557,24 @@ class DefaultFollowsYou(RouterTest):
         self.r._follow_default()
         self.assertEqual(self.r.default_failed, {SPEAKERS})
         self.assertEqual(self.r.default_output, BUDS)
+
+    def test_refused_default_is_tried_again_when_it_reconnects(self):
+        def scan(outputs):
+            with mock.patch.object(af, "list_devices", lambda flow=af.E_RENDER: list(outputs) if flow == af.E_RENDER else list(INPUTS)), \
+                    mock.patch.object(af, "default_device_id", lambda flow: BUDS):
+                self.r.dev_refresh = 0.0
+                self.r._refresh_devices()
+            self.r._update_targets()
+            self.r._follow_default()
+
+        self.r.policy = FailingPolicy()
+        scan(OUTPUTS)                                           # Windows refuses the laptop's speakers
+        self.r.policy = FakePolicy()
+        scan(OUTPUTS)
+        self.assertEqual(self.defaults(), [])                   # still connected: not tried again
+        scan([d for d in OUTPUTS if d["id"] != SPEAKERS])
+        scan(OUTPUTS)
+        self.assertEqual(self.defaults(), [SPEAKERS])
 
     def test_apps_already_on_their_speakers_get_pinned_once(self):
         # Spotify plays on the laptop speakers only because they were the default: pin it there,
@@ -725,6 +780,22 @@ class PauseQuitRestart(RouterTest):
         self.assertIn("reset", policy.calls)
 
 
+    def test_a_hung_engine_cannot_freeze_pause_or_quit(self) -> None:
+        engine = mock.Mock(done=threading.Event(), restored=set())   # told to stop, but never finishes
+        with mock.patch.object(af, "SLIDE_STOP_SECONDS", 0.05):
+            worker, policy = self.run_router()
+            self.r.slide = {"engine": engine, "exe": "spotify.exe", "name": "Spotify.exe"}
+            self.r.state["slide_journal"] = {"spotify.exe|x": [1.0, 1.0]}
+            self.r.set_paused(True)
+            time.sleep(0.3)
+            self.assertEqual(policy.calls.count("reset"), 1)
+            self.assertIs(self.r.slide_stopping[0], engine)          # kept until it finishes...
+            self.assertTrue(self.r.state["slide_journal"])           # ...and so are the levels to put back
+            self.stop(worker)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(policy.calls.count("reset"), 2)
+
+
 class ExtensionListener(unittest.TestCase):
     def setUp(self):
         logging.disable(logging.CRITICAL)
@@ -835,6 +906,43 @@ class MenuRebuild(RouterTest):
         self.assertEqual(len(rebuilt), 2)
 
 
+    def test_menu_is_rebuilt_when_a_speaker_is_renamed(self):
+        r = self.r
+        rebuilt = []
+        r.on_change = lambda: rebuilt.append(1)
+        with mock.patch.object(af, "list_sessions", lambda flow=af.E_RENDER: {}), \
+                mock.patch.object(r, "_refresh_devices", lambda: None), \
+                mock.patch.object(r, "_refresh_monitors", lambda: None):
+            r.tick()
+            r.outputs = OUTPUTS[:2] + [dict(OUTPUTS[2], name="Gym (Buds)")]   # not any screen's speakers right now
+            r.tick()
+        self.assertEqual(len(rebuilt), 2)
+
+
+class DeviceNames(unittest.TestCase):
+    def test_a_renamed_speaker_shows_its_new_name(self):
+        name, reads = ["Speakers (Realtek)"], []
+
+        def read(d, dev_id):
+            reads.append(dev_id)
+            return dev(dev_id, "Speakers (Realtek)" if len(reads) == 1 else "Desk (Realtek)")
+
+        with mock.patch.object(af, "_active_endpoints", lambda flow: [mock.Mock(GetId=lambda: SPEAKERS)]), \
+                mock.patch.object(af, "device_name", lambda d: name[0]), \
+                mock.patch.object(af, "_read_device", read), mock.patch.dict(af._device_info, clear=True):
+            old = af.list_devices()[0]
+            af.list_devices()
+            self.assertEqual(len(reads), 1)                     # the slow full read is done once...
+            name[0] = None
+            af.list_devices()
+            self.assertEqual(len(reads), 1)                     # (a name that can't be read isn't a rename)
+            name[0] = "Desk (Realtek)"
+            self.assertEqual(af.list_devices()[0]["name"], "Desk (Realtek)")   # ...and again on a rename
+            self.assertEqual(old["name"], "Speakers (Realtek)")   # a new entry, so the change is noticed
+            af.list_devices()
+            self.assertEqual(len(reads), 2)
+
+
 class Retries(RouterTest):
     """A switch that fails (often an app still starting) is tried again a few times."""
 
@@ -928,7 +1036,7 @@ class Retries(RouterTest):
 
 
 class TrayMenu(RouterTest):
-    def build(self):
+    def build(self, worker=None):
         import pystray
         captured = {}
 
@@ -949,10 +1057,11 @@ class TrayMenu(RouterTest):
             def stop(self):
                 captured["stopped"] = True
 
-        done = threading.Thread(target=lambda: None)
-        done.start()
+        if worker is None:
+            worker = threading.Thread(target=lambda: None)
+            worker.start()
         with mock.patch.object(pystray, "Icon", FakeIcon):
-            af.run_tray(self.r, done)
+            af.run_tray(self.r, worker)
         self.captured = captured
         return captured["menu"]
 
@@ -965,6 +1074,16 @@ class TrayMenu(RouterTest):
         patcher = mock.patch.object(af, "starts_with_windows", lambda: True)   # no real shortcut lookups
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_quit_does_not_wait_forever_for_the_router(self):
+        hung = threading.Event()
+        self.addCleanup(hung.set)
+        worker = threading.Thread(target=hung.wait, daemon=True)
+        worker.start()
+        started = time.monotonic()
+        with mock.patch.object(af, "QUIT_SECONDS", 0.05):
+            self.build(worker)
+        self.assertLess(time.monotonic() - started, 2)
 
     def test_top_level_layout(self):
         texts = [i.text for i in self.build().items]

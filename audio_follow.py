@@ -71,6 +71,7 @@ except ImportError:  # older/newer pycaw layouts
     from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
     from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
 from pycaw.api.audioclient import IChannelAudioVolume
+from pycaw.api.mmdeviceapi import PROPERTYKEY
 from pycaw.api.policyconfig import IPolicyConfig
 from pycaw.constants import CLSID_CPolicyConfigClient
 
@@ -111,6 +112,8 @@ JUST_CONNECTED_SECONDS = 10  # Windows making a device the default this soon aft
 # Endpoint property keys (lower-cased "{fmtid} pid", as pycaw stores them)
 PKEY_ENUMERATOR_NAME = "{a45c254e-df1c-4efd-8020-67d146a850e0} 24"   # "HDAUDIO", "BTHENUM", ...
 PKEY_PARENT_NAME = "{b3f8fa53-0004-438e-9003-51a46e139bfc} 6"        # "SOUNDPEATS Air6 HS Hands-Free"
+PKEY_FRIENDLY_NAME = PROPERTYKEY(GUID("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)
+STGM_READ = 0
 SESSION_ACTIVE = 1
 SESSION_EXPIRED = 2
 MONITORINFOF_PRIMARY = 0x1
@@ -134,7 +137,9 @@ MAX_DRAG_SECONDS = 30        # safety net if a "drag ended" event is ever missed
 
 # "Slide sound while dragging": a playing window's sound follows it across the screens while dragged.
 SLIDE_FRAME_SECONDS = 1 / 60   # where the window is gets passed to the sound this often while dragging
+SLIDE_STOP_SECONDS = 6         # Pause/Quit wait this long for it to finish (starting a capture can take 5)
 SLIDE_GLIDE_SECONDS = 0.06     # the sound eases toward the window's position, so a jerky mouse sounds smooth
+QUIT_SECONDS = 15              # Quit/Restart wait this long for the router (twice SLIDE_STOP_SECONDS, if you paused first)
 DPI_PER_MONITOR_AWARE_V2 = -4
 
 # Windows' own UI takes focus while you use it (the volume flyout, taskbar, Start, our tray menu),
@@ -238,9 +243,13 @@ def _write_json(path, data):
     os.replace(tmp, path)
 
 
+_config_lock = threading.RLock()  # the tray menu and the router both change and save settings
+
+
 def save_config(cfg):
     os.makedirs(DATA_DIR, exist_ok=True)
-    _write_json(CONFIG_PATH, cfg)
+    with _config_lock:
+        _write_json(CONFIG_PATH, cfg)
 
 
 def version_tuple(v):
@@ -310,13 +319,27 @@ def list_devices(flow=E_RENDER):
     out = []
     for dev in _active_endpoints(flow):
         dev_id = dev.GetId()
-        if dev_id not in _device_info:   # reading all properties is ~30 ms a device; they never change
+        # Reading all properties is ~30 ms a device, so only again when it's renamed (the name alone: ~0.1 ms).
+        # Earbuds can also get their full name a moment after they connect.
+        known = _device_info.get(dev_id)
+        if not known or (device_name(dev) or known["name"]) != known["name"]:
             _device_info[dev_id] = _read_device(dev, dev_id)
         out.append(_device_info[dev_id])
     return out
 
 
 _device_info = {}
+
+
+def device_name(dev):
+    """The device's name in Windows' sound settings, or None."""
+    try:
+        value = dev.OpenPropertyStore(STGM_READ).GetValue(PKEY_FRIENDLY_NAME)
+        name = value.GetValue()
+        value.clear()
+        return name
+    except Exception:
+        return None
 
 
 def _read_device(dev, dev_id):
@@ -1851,7 +1874,7 @@ class Router:
         self.last_summary = None
         self.update = None              # {"version", "url"} when a newer release exists
         self.pinned = {}                # pid -> output we set for it explicitly (so it ignores the default)
-        self.default_failed = set()     # outputs Windows refused as default (warned once)
+        self.default_failed = set()     # outputs Windows refused as default (until they reconnect)
         self.expected_default = None    # the default output as we last set or saw it
         self.connected_at = {}          # output id -> when it (re)connected
         self.devices_listed = False     # True after the first device scan since start
@@ -1941,11 +1964,12 @@ class Router:
 
     def set_update_checks(self, on):
         """Tray "Check for updates" checkbox."""
-        self.cfg["check_for_updates"] = on
-        try:
-            save_config(self.cfg)
-        except OSError:
-            log.exception("Couldn't save the update setting")
+        with _config_lock:
+            self.cfg["check_for_updates"] = on
+            try:
+                save_config(self.cfg)
+            except OSError:
+                log.exception("Couldn't save the update setting")
         if on:
             threading.Thread(target=self.check_for_update, daemon=True).start()
         else:
@@ -2009,11 +2033,12 @@ class Router:
         if self.healed.get(key) != same[0]["id"]:
             self.healed[key] = same[0]["id"]
             log.info("Paired speaker %s was replaced by Windows - now using %s", pair.get("name"), same[0]["name"])
-            pair.update(id=same[0]["id"], name=same[0]["name"])   # remember it, so this is a one-off
-            try:
-                save_config(self.cfg)
-            except OSError:
-                log.exception("Couldn't save the updated pairing")
+            with _config_lock:
+                pair.update(id=same[0]["id"], name=same[0]["name"])   # remember it, so this is a one-off
+                try:
+                    save_config(self.cfg)
+                except OSError:
+                    log.exception("Couldn't save the updated pairing")
         return same[0]
 
     def _targets_for(self, key):
@@ -2076,11 +2101,12 @@ class Router:
             d = guess_speaker(m, self.outputs, usual, names)
             if not d:
                 continue
-            self.cfg["monitors"][key] = {"label": describe_monitor(m), "id": d["id"], "name": d["name"]}
-            try:
-                save_config(self.cfg)
-            except OSError:
-                log.exception("Couldn't save the pairing")
+            with _config_lock:
+                self.cfg["monitors"][key] = {"label": describe_monitor(m), "id": d["id"], "name": d["name"]}
+                try:
+                    save_config(self.cfg)
+                except OSError:
+                    log.exception("Couldn't save the pairing")
             title = screen_title(m)
             log.info("Paired %s with %s", title, d["name"])
             if not self.first_run:   # on the first run the welcome message covers it
@@ -2117,6 +2143,7 @@ class Router:
             self.outputs = [d for d in list_devices(E_RENDER) if not d["hands_free"]]
             self.inputs = list_devices(E_CAPTURE)
             appeared = {d["id"] for d in self.outputs + self.inputs} - before
+            self.default_failed -= appeared   # one Windows refused as default gets a new try when it reconnects
             for (pid, flow), f in [(k, f) for k, f in self.failures.items() if f[0] in appeared]:
                 # A device that (re)connected gets fresh tries. For speakers, also forget the failed
                 # switch itself, or it would count as done and never be tried again.
@@ -2393,11 +2420,12 @@ class Router:
 
     def set_slide(self, on, key="slide_sound"):
         """Tray "Slide sound while dragging" checkbox (and "Left/right follows the window": slide_pan)."""
-        self.cfg[key] = on
-        try:
-            save_config(self.cfg)
-        except OSError:
-            log.exception("Couldn't save the slide setting")
+        with _config_lock:
+            self.cfg[key] = on
+            try:
+                save_config(self.cfg)
+            except OSError:
+                log.exception("Couldn't save the slide setting")
         self.on_change()
 
     def _slide_journal(self, entries):
@@ -2592,7 +2620,7 @@ class Router:
     def _slide_end(self, wait: bool = False) -> None:
         """Stop the engine (straight away on Pause, Quit or an error) and forget the levels it put back."""
         if wait and self.slide_stopping:
-            self.slide_stopping[0].done.wait()
+            self.slide_stopping[0].done.wait(SLIDE_STOP_SECONDS)
             self._restore_slide_journal(force=True)
         sl, self.slide = self.slide, None
         engine = sl and sl["engine"]
@@ -2600,7 +2628,7 @@ class Router:
             return
         if not engine.done.is_set():
             engine.stop()
-            if not engine.done.wait(None if wait else 1.0):
+            if not engine.done.wait(SLIDE_STOP_SECONDS if wait else 1.0):
                 # Still starting (or putting levels back): keep it until it's done, and keep its
                 # notes, so nothing forgets what it may still change. See _restore_slide_journal.
                 log.warning("Slide sound for %s is still stopping", sl["name"])
@@ -2637,11 +2665,12 @@ class Router:
                 log.info("Lining up speakers: only heard %s", found)
                 self.notify("Couldn't hear every speaker's clicks clearly. Turn the volume up a little and try again.")
                 return
-            self.cfg["speaker_latency_ms"] = {**self.cfg.get("speaker_latency_ms", {}), **found}
-            try:
-                save_config(self.cfg)
-            except OSError:
-                log.exception("Couldn't save the speaker line-up")
+            with _config_lock:
+                self.cfg["speaker_latency_ms"] = {**self.cfg.get("speaker_latency_ms", {}), **found}
+                try:
+                    save_config(self.cfg)
+                except OSError:
+                    log.exception("Couldn't save the speaker line-up")
             log.info("Lined up speakers (ms until they reach you): %s", found)
             self.notify("Speakers lined up. Sliding sound now crosses between screens without an echo.")
 
@@ -2661,9 +2690,9 @@ class Router:
         self._headphones_connected()
         self._update_targets()
         self._follow_default()
-        # The menu lists every speaker and mic, so a device (dis)connecting rebuilds it too, even
-        # when no screen's speakers change (e.g. headphones you've used before).
-        shown = (self.summary(), self.helper_status(), [d["id"] for d in self.outputs + self.inputs])
+        # The menu lists every speaker and mic, so one (dis)connecting or being renamed rebuilds it
+        # too, even when no screen's speakers change (e.g. headphones you've used before).
+        shown = (self.summary(), self.helper_status(), [(d["id"], d["name"]) for d in self.outputs + self.inputs])
         if shown != self.last_summary:   # e.g. a speaker pick, or the browser helper (dis)connected
             self.last_summary = shown
             self.on_change()
@@ -2808,8 +2837,9 @@ class Router:
                 if self.wake.wait(float(self.cfg.get("poll_seconds", 1.0))):
                     time.sleep(COALESCE_SECONDS)
                 self.wake.clear()
-            self._slide_end(wait=True)
-            if not self.restarting:   # quitting: don't leave apps pinned to our last choices
+            if self.restarting:
+                self._slide_end(wait=True)
+            else:   # quitting: don't leave apps pinned to our last choices
                 self._reset_all_apps()  # (a restart re-routes them in a moment, so skip the blip)
         finally:
             comtypes.CoUninitialize()
@@ -3072,7 +3102,9 @@ def run_tray(router, worker):
                    "audio_follow_config.broken.json.")
 
     icon.run(setup=setup)
-    worker.join()   # audio restoration must finish before exit or launching the replacement
+    worker.join(QUIT_SECONDS)   # audio restoration should finish before exit or launching the replacement
+    if worker.is_alive():
+        log.warning("Gave up waiting for the sound to be put back: the next start does it")
 
 
 # ---------------------------------------------------------------- main
